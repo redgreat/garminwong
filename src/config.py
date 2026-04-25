@@ -50,6 +50,18 @@ def get_db_config():
     return get_config().get('database', {})
 
 
+def get_db_type():
+    """
+    数据库类型：pg（默认）或 oracle。
+    与 conf/config.yml 中 database.type 对应。
+    """
+    db = get_config().get('database') or {}
+    t = db.get('type')
+    if t is None or str(t).strip() == '':
+        return 'pg'
+    return str(t).strip().lower()
+
+
 def get_garmin_config():
     """获取佳明配置"""
     return get_config().get('garmin', {})

@@ -1,5 +1,7 @@
-# 数据库配置
+# 数据库配置（type: pg | oracle）
+# 表结构设计约定：每个字段须有 COMMENT（字段备注），每个表须有 COMMENT ON TABLE（表备注）；建表脚本见 script/datastruct.sql 与 script/datastruct_oracle.sql。
 database:
+  type: pg
   host: localhost
   port: 5432
   db: db
