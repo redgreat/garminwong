@@ -92,3 +92,16 @@ garmin:
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## 桌面客户端（Rust，直连设备 → MQTT）
+
+`app/` 目录下还有一个独立的 Rust 桌面客户端：**不登录 Garmin Connect、不导入 Garmin Connect、不写本项目的数据库**，
+直接从佳明设备抽取 FIT 文件并只通过 MQTT 发布，消费端由你自己实现。
+
+- 功能与协议文档：[`app/README.md`](app/README.md)、[`doc/device-sync-plan.md`](doc/device-sync-plan.md)、[`doc/garmin-ble-protocol.md`](doc/garmin-ble-protocol.md)
+- 数据源：BLE 直连（ML/MLR + GFDI）、USB 大容量存储、Garmin Express 本地缓存
+- 发布：`fit.begin/chunk/end` 原始 FIT + `activity.summary` / `activity.track` / `monitor.samples` 等归一化 JSON
+- 图形界面（egui）+ 托盘，支持 macOS / Windows / Linux
+- 下载预编译安装包：仓库 **Releases** 页面（macOS 提供 Apple Silicon 的 `.dmg` 与 `.pkg`）

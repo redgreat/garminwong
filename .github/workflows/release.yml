@@ -1,0 +1,125 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "创建 GitHub Release（手动触发时用当前分支名作为标签）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: garminwong
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cmd: pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            cmd: bash script/release.sh --build-only --out-dir dist
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cmd: bash script/release.sh --build-only --out-dir dist
+            # Linux 只是附赠，失败不要拖垮 macOS / Windows 的发布
+            continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config libxkbcommon-dev libssl-dev
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      # macOS 的 PKG / DMG 里是同一个 ad-hoc 签名的应用，均未公证。
+      - name: Build and package
+        shell: bash
+        run: ${{ matrix.cmd }}
+
+      - name: Show produced packages
+        shell: bash
+        run: ls -lh dist/ || true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          # 只上传最终发布文件；暂存目录 dist/.stage 含 /Applications 符号链接，
+          # 不排除的话上传器会跟随链接遍历而卡住。
+          path: |
+            dist/*.zip
+            dist/*.pkg
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    # always()：某个平台构建失败时，仍然把已经成功的平台包发布出去
+    # （macOS arm64 是主目标，不能被 Linux 的依赖问题拖住）。
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.publish)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate release notes from git log
+        run: bash script/release.sh --notes-only > dist/release-notes.md
+
+      - name: Create or update GitHub Release and upload packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          shopt -s nullglob
+          files=(dist/*.zip dist/*.pkg dist/*.dmg dist/*.tar.gz dist/*.deb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "没有可上传的安装包（所有平台构建都失败了）"
+            exit 1
+          fi
+          echo "准备上传："; ls -lh "${files[@]}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" --title "GarminWong $TAG" --notes-file dist/release-notes.md "${files[@]}"
+          fi
+          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"

@@ -1,0 +1,1397 @@
+//! BLE 直连数据源：Multi-Link（ML/MLR）传输 + GFDI 文件下载状态机。
+//!
+//! 结构：
+//! - [`BleTransport`]：最小传输抽象（写一包、收通知、MTU），真机用 [`RealBleTransport`]
+//!   （btleplug），测试/演示用内存里的 [`MockDevice`]。
+//! - [`BleLink`]：在任意传输上跑 ML 握手、COBS 解帧、GFDI 消息分发：
+//!   `5024` 设备信息、`5052` 时间、`5030` 系统事件、`5004`/`5054` 文件块、
+//!   `5000` 响应、`5002` 下载请求、`5007/5008/5031` 目录/归档、`5022` 取消。
+//! - [`BleSession`]：更高层流程：握手 → 设备信息 → 目录 → 下载 FIT → 归档。
+//!
+//! 协议细节见 `doc/garmin-ble-protocol.md`。
+
+use crate::gfdi::{
+    self, CobsStream, CompressedReceiver, ControlMessage, DeviceInformation, DirectoryEntry,
+    FileReceiver, MlrPacket,
+};
+use crate::model::{fit_type_data_type, DeviceInfo, FitFile};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+
+/// 盒子化的异步 Future（避免引入 async-trait 依赖）。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// ---------------------------------------------------------------------------
+// 传输抽象
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    Disconnected(String),
+    Write(String),
+    Other(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportError::Disconnected(s) => write!(f, "连接已断开: {s}"),
+            TransportError::Write(s) => write!(f, "写入失败: {s}"),
+            TransportError::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+/// 扫描/选中的设备描述。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScannedDevice {
+    pub id: String,
+    pub name: String,
+    pub rssi: Option<i16>,
+    pub is_garmin: bool,
+}
+
+/// 判定广播名是否像佳明手表（参考 garmin-ble 的名字提示表）。
+pub fn looks_like_garmin(name: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "garmin", "fenix", "forerunner", "venu", "vivo", "instinct", "epix", "enduro",
+        "tactix", "quatix", "marq", "descent", "approach", "lily",
+    ];
+    let lower = name.to_lowercase();
+    HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// Garmin 私有 GATT 服务基址：`6A4E{xxxx}-667B-11E3-949A-0800200C9A66`。
+pub fn garmin_uuid(short: u16) -> uuid::Uuid {
+    uuid::Uuid::parse_str(&format!("6a4e{short:04x}-667b-11e3-949a-0800200c9a66")).unwrap()
+}
+
+/// RX 特征候选 `0x2810..=0x2814`，TX = RX + 0x10（写特征）。
+pub const RX_SHORT_RANGE: std::ops::RangeInclusive<u16> = 0x2810..=0x2814;
+pub const TX_OFFSET: u16 = 0x10;
+
+/// 已建立 GATT 连接的佳明设备。
+pub trait BleTransport: Send + Sync {
+    fn write<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<(), TransportError>>;
+    fn take_notifications(&self) -> mpsc::UnboundedReceiver<Vec<u8>>;
+    fn mtu(&self) -> usize;
+    fn name(&self) -> String;
+    fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>>;
+}
+
+// ---------------------------------------------------------------------------
+// 真机传输（btleplug）
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod real {
+    use super::*;
+    use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
+    use btleplug::platform::{Adapter, Manager, Peripheral};
+    use futures_util::StreamExt;
+
+    pub async fn manager_adapter() -> Result<Adapter, String> {
+        let manager = Manager::new().await.map_err(|e| format!("蓝牙不可用: {e}"))?;
+        let adapters = manager
+            .adapters()
+            .await
+            .map_err(|e| format!("获取蓝牙适配器失败: {e}"))?;
+        adapters
+            .into_iter()
+            .next()
+            .ok_or_else(|| "没有找到蓝牙适配器".to_string())
+    }
+
+    async fn collect(adapter: &Adapter) -> Vec<ScannedDevice> {
+        let mut out = Vec::new();
+        let Ok(peripherals) = adapter.peripherals().await else {
+            return out;
+        };
+        for p in peripherals {
+            let props = p.properties().await.ok().flatten();
+            let (name, rssi) = props
+                .as_ref()
+                .map(|pr| (pr.local_name.clone().unwrap_or_default(), pr.rssi))
+                .unwrap_or_default();
+            out.push(ScannedDevice {
+                id: p.id().to_string(),
+                is_garmin: looks_like_garmin(&name),
+                name,
+                rssi,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.is_garmin
+                .cmp(&a.is_garmin)
+                .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
+        });
+        out.retain(|d| !d.name.is_empty());
+        out
+    }
+
+    /// 扫描 BLE 设备，`duration` 后返回（佳明设备优先）。
+    pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, String> {
+        let adapter = manager_adapter().await?;
+        adapter
+            .start_scan(ScanFilter::default())
+            .await
+            .map_err(|e| format!("启动扫描失败: {e}"))?;
+        tokio::time::sleep(duration).await;
+        let out = collect(&adapter).await;
+        let _ = adapter.stop_scan().await;
+        Ok(out)
+    }
+
+    fn name_matches(name: &str, want: Option<&str>) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        match want {
+            Some(w) if !w.is_empty() => {
+                let l = name.to_lowercase();
+                let w = w.to_lowercase();
+                l == w || l.contains(&w)
+            }
+            _ => looks_like_garmin(name),
+        }
+    }
+
+    /// 按 id / 名字（或默认“像佳明”）找到设备并连接，订阅 RX 通知。
+    pub async fn connect(filter: Option<&str>) -> Result<RealBleTransport, String> {
+        let adapter = manager_adapter().await?;
+        let want = filter.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let mut chosen: Option<(Peripheral, String)> = None;
+
+        let try_pick = |peripherals: Vec<Peripheral>| async {
+            for p in peripherals {
+                let id = p.id().to_string();
+                let props = p.properties().await.ok().flatten();
+                let name = props
+                    .as_ref()
+                    .and_then(|pr| pr.local_name.clone())
+                    .unwrap_or_default();
+                let want_id = want.map(|w| w.to_lowercase() == id.to_lowercase()).unwrap_or(false);
+                if want_id || name_matches(&name, want) {
+                    return Some((p, name));
+                }
+            }
+            None
+        };
+
+        if let Ok(ps) = adapter.peripherals().await {
+            chosen = try_pick(ps).await;
+        }
+        if chosen.is_none() {
+            adapter
+                .start_scan(ScanFilter::default())
+                .await
+                .map_err(|e| format!("启动扫描失败: {e}"))?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline && chosen.is_none() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(ps) = adapter.peripherals().await {
+                    chosen = try_pick(ps).await;
+                }
+            }
+            let _ = adapter.stop_scan().await;
+        }
+        let Some((peripheral, name)) = chosen else {
+            return Err("未找到佳明设备（请确认手表已开启蓝牙广播）".to_string());
+        };
+
+        peripheral
+            .connect()
+            .await
+            .map_err(|e| format!("连接 {name} 失败: {e}"))?;
+        peripheral
+            .discover_services()
+            .await
+            .map_err(|e| format!("发现 GATT 服务失败: {e}"))?;
+        let chars = peripheral
+            .characteristics();
+
+        let mut rx_char = None;
+        let mut rx_short = 0u16;
+        for short in RX_SHORT_RANGE {
+            let want_uuid = garmin_uuid(short);
+            if let Some(c) = chars.iter().find(|c| c.uuid == want_uuid) {
+                rx_char = Some(c.clone());
+                rx_short = short;
+                break;
+            }
+        }
+        let Some(rx_char) = rx_char else {
+            let _ = peripheral.disconnect().await;
+            return Err(format!(
+                "{name} 没有 Garmin 私有特征（6a4e2810..2814），可能不是佳明手表"
+            ));
+        };
+        let tx_uuid = garmin_uuid(rx_short + TX_OFFSET);
+        let tx_char = chars.iter().find(|c| c.uuid == tx_uuid).cloned();
+        peripheral
+            .subscribe(&rx_char)
+            .await
+            .map_err(|e| format!("订阅 RX 通知失败: {e}"))?;
+
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let stream = peripheral
+            .notifications()
+            .await
+            .map_err(|e| format!("读取通知流失败: {e}"))?;
+        tokio::spawn(async move {
+            let mut stream = stream;
+            while let Some(n) = stream.next().await {
+                if tx.send(n.value).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(RealBleTransport {
+            peripheral,
+            tx_char: tx_char.map(|c| c.uuid),
+            rx: std::sync::Mutex::new(Some(rx)),
+            mtu: 23, // btleplug 不暴露协商 MTU；保守用默认值，GFDI 走分片
+            name,
+            write_with_response: false,
+        })
+    }
+
+    pub struct RealBleTransport {
+        peripheral: Peripheral,
+        tx_char: Option<uuid::Uuid>,
+        rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+        mtu: usize,
+        name: String,
+        write_with_response: bool,
+    }
+
+    impl BleTransport for RealBleTransport {
+        fn write<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<(), TransportError>> {
+            Box::pin(async move {
+                let Some(tx_uuid) = self.tx_char else {
+                    return Err(TransportError::Other("缺少 TX 特征（RX+0x10）".to_string()));
+                };
+                let chars = self
+                    .peripheral
+                    .characteristics();
+                let Some(tx) = chars.iter().find(|c| c.uuid == tx_uuid) else {
+                    return Err(TransportError::Other("TX 特征不存在".to_string()));
+                };
+                let wt = if self.write_with_response {
+                    WriteType::WithResponse
+                } else {
+                    WriteType::WithoutResponse
+                };
+                self.peripheral
+                    .write(tx, data, wt)
+                    .await
+                    .map_err(|e| TransportError::Write(e.to_string()))
+            })
+        }
+
+        fn take_notifications(&self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+            self.rx
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| mpsc::unbounded_channel().1)
+        }
+
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+
+        fn name(&self) -> String {
+            self.name.clone()
+        }
+
+        fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            Box::pin(async move {
+                self.peripheral
+                    .disconnect()
+                    .await
+                    .map_err(|e| TransportError::Other(e.to_string()))
+            })
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[allow(unused_imports)]
+pub use real::{connect, scan, RealBleTransport};
+
+// ---------------------------------------------------------------------------
+// 内存模拟链路（MockDevice 驱动的 BleTransport）
+// ---------------------------------------------------------------------------
+
+/// 内嵌模拟设备的传输：把一次“写”变成 MockDevice 的一轮处理，
+/// 并把其产出的通知异步送进接收通道（由后台任务转存，避免在写调用里递归）。
+pub struct MockTransport {
+    device: Arc<Mutex<gfdi::MockDevice>>,
+    rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    out_tx: mpsc::UnboundedSender<Vec<u8>>,
+    mtu: usize,
+    name: String,
+}
+
+impl MockTransport {
+    pub fn new(device: gfdi::MockDevice) -> Self {
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        // 转存：out_rx -> rx_tx（实际上直接共用，这里保留结构以便将来加延迟）
+        tokio::spawn(async move {
+            let mut out_rx = out_rx;
+            while let Some(v) = out_rx.recv().await {
+                if rx_tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let mtu = device.mtu;
+        let name = device.info.bluetooth_name.clone();
+        Self {
+            device: Arc::new(Mutex::new(device)),
+            rx: std::sync::Mutex::new(Some(rx_rx)),
+            out_tx,
+            mtu,
+            name,
+        }
+    }
+
+    pub fn device(&self) -> Arc<Mutex<gfdi::MockDevice>> {
+        self.device.clone()
+    }
+}
+
+impl BleTransport for MockTransport {
+    fn write<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(async move {
+            let mut dev = self.device.lock().await;
+            dev.on_write(data);
+            for n in dev.drain_notifications() {
+                let _ = self.out_tx.send(n);
+            }
+            Ok(())
+        })
+    }
+
+    fn take_notifications(&self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        self.rx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| mpsc::unbounded_channel().1)
+    }
+
+    fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GFDI 会话（BleLink）
+// ---------------------------------------------------------------------------
+
+/// 收到的 GFDI 响应（5000）——按被引用的消息类型分类后的结果。
+#[derive(Debug, Clone)]
+pub enum Response {
+    Status {
+        ref_type: u16,
+        status: u8,
+        data: Vec<u8>,
+    },
+    Download(Result<gfdi::DownloadResponse, String>),
+    Filter(bool),
+    FileTransfer { status: u8, offset: u32 },
+    Compressed { seq: u8, status: u8 },
+    SupportedFileTypes(Result<Vec<gfdi::SupportedFileType>, String>),
+    Other { ref_type: u16, status: u8 },
+}
+
+/// 主机侧 GFDI 设备链路：负责握手、分片写、COBS 组帧、消息分发与通用应答。
+pub struct BleLink {
+    transport: Arc<dyn BleTransport>,
+    gfdi_handle: Option<u8>,
+    notify_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cobs: CobsStream,
+    max_write: usize,
+    max_packet_size: usize,
+    /// 设备信息（5024 上报后填充）
+    pub device_info: Option<DeviceInformation>,
+    /// 收到的 5000 响应队列
+    responses: VecDeque<Response>,
+    /// 设备发来的 5030 系统事件
+    events: Vec<(u8, u8)>,
+    /// 设备要求取消的传输（5022）
+    cancels: Vec<gfdi::CancelTransfer>,
+    /// 正在进行的文件传输（当前接收器）
+    file_rx: Option<FileReceiver>,
+    compressed_rx: Option<CompressedReceiver>,
+    /// 当前传输的元数据（索引等）
+    current_file: Option<CurrentTransfer>,
+    /// 设备发来的控制消息队列
+    control: VecDeque<ControlMessage>,
+    /// 原始未识别/调试消息计数
+    pub raw_frames: usize,
+    /// 已发送给设备的消息类型记录（测试用）
+    pub sent: Vec<u16>,
+    /// 请求 ID 计数器（5043 protobuf）
+    pub next_request_id: u16,
+}
+
+pub(crate) struct CurrentTransfer {
+    file_index: u16,
+    pub(crate) expected_size: usize,
+    #[allow(dead_code)]
+    started: std::time::Instant,
+}
+
+impl BleLink {
+    /// 建立链路（不做握手）。`transport` 必须已订阅 RX 通知。
+    pub async fn new(transport: Arc<dyn BleTransport>) -> Self {
+        let notify_rx = transport.take_notifications();
+        let max_write = transport.mtu().saturating_sub(3).max(20);
+        Self {
+            transport,
+            gfdi_handle: None,
+            notify_rx,
+            cobs: CobsStream::new(),
+            max_write,
+            max_packet_size: 0,
+            device_info: None,
+            responses: VecDeque::new(),
+            events: Vec::new(),
+            cancels: Vec::new(),
+            file_rx: None,
+            compressed_rx: None,
+            current_file: None,
+            control: VecDeque::new(),
+            raw_frames: 0,
+            sent: Vec::new(),
+            next_request_id: 1,
+        }
+    }
+
+    pub fn transport(&self) -> &Arc<dyn BleTransport> {
+        &self.transport
+    }
+
+    pub fn gfdi_handle(&self) -> Option<u8> {
+        self.gfdi_handle
+    }
+
+    /// 单次 BLE 写上限（MTU-3，至少 20）。
+    pub fn max_write(&self) -> usize {
+        self.max_write
+    }
+
+    /// 底层写一包（不切分）。
+    async fn write_raw(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.transport.write(data).await
+    }
+
+    /// 把一条 MLR 负载按 BLE 写上限分片写到设备（host→watch：`[handle] + payload`）。
+    async fn send_mlr(&self, handle: u8, payload: &[u8]) -> Result<(), TransportError> {
+        let body = self.max_write.saturating_sub(1).max(1);
+        for chunk in payload.chunks(body) {
+            let mut pkt = Vec::with_capacity(chunk.len() + 1);
+            pkt.push(handle);
+            pkt.extend_from_slice(chunk);
+            self.write_raw(&pkt).await?;
+        }
+        Ok(())
+    }
+
+    /// 发一条控制帧（首字节 0 的 13 字节帧）。
+    async fn send_control(&self, frame: &[u8]) -> Result<(), TransportError> {
+        self.write_raw(frame).await
+    }
+
+    /// 把一条 GFDI 消息发到数据通道（COBS 编码 + MLR 分片）。
+    pub async fn send_gfdi(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), String> {
+        let Some(handle) = self.gfdi_handle else {
+            return Err("尚未注册 GFDI 服务（请先 handshake）".to_string());
+        };
+        let frame = gfdi::encode_frame(msg_type, payload);
+        let wire = gfdi::cobs_frame_encode(&frame);
+        self.sent.push(msg_type);
+        self.send_mlr(handle, &wire).await.map_err(|e| e.to_string())
+    }
+
+    /// 等待通知并处理一帧（超时）。处理过程中会自动回复 ACK 等。
+    pub async fn poll_once(&mut self, timeout: Duration) -> Result<Option<Received>, String> {
+        match tokio::time::timeout(timeout, self.notify_rx.recv()).await {
+            Ok(Some(data)) => {
+                self.on_notification(&data).await?;
+                Ok(Some(Received::Data))
+            }
+            Ok(None) => Err("BLE 通知通道已关闭".to_string()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// 处理一包通知：按 MLR 路由 → 控制帧或 GFDI 数据（COBS 解帧 → GFDI 分发）。
+    pub async fn on_notification(&mut self, data: &[u8]) -> Result<(), String> {
+        let Some(pkt) = gfdi::parse_mlr_packet(data) else {
+            return Ok(());
+        };
+        match pkt {
+            MlrPacket::Control(raw) => {
+                if let Some(msg) = gfdi::parse_control_message(raw) {
+                    self.control.push_back(msg);
+                }
+            }
+            MlrPacket::Flagged { handle: _, raw } | MlrPacket::Bare { handle: _, raw } => {
+                // 设备→主机的带标志帧与裸 handle 帧都带路由字节；GFDI 负载从 raw[1..]
+                let payload = gfdi::mlr_service_payload(raw);
+                for decoded in self.cobs.feed(payload) {
+                    self.raw_frames += 1;
+                    let Ok((msg_type, body)) = gfdi::decode_frame(&decoded) else {
+                        continue;
+                    };
+                    self.on_gfdi_message(msg_type, body).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 分发一条 GFDI 消息，并按协议写回复。
+    async fn on_gfdi_message(&mut self, msg_type: u16, body: Vec<u8>) -> Result<(), String> {
+        match msg_type {
+            gfdi::MSG_RESPONSE => {
+                self.on_response(&body);
+            }
+            gfdi::MSG_DEVICE_INFORMATION => {
+                if let Ok(info) = gfdi::parse_device_information(&body) {
+                    self.max_packet_size = info.max_packet_size as usize;
+                    self.device_info = Some(info.clone());
+                    let resp = build_device_info_reply(&info);
+                    self.reply_response(gfdi::MSG_DEVICE_INFORMATION, gfdi::STATUS_ACK, &resp).await?;
+                } else {
+                    self.reply_status(gfdi::MSG_DEVICE_INFORMATION, gfdi::STATUS_ERROR).await?;
+                }
+            }
+            gfdi::MSG_CURRENT_TIME_REQUEST => {
+                let reference = body
+                    .first_chunk::<4>()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .unwrap_or(0);
+                let frame = gfdi::build_time_response_frame(reference, local_utc_offset_secs());
+                let (_, payload) = gfdi::decode_frame(&frame)?;
+                self.send_gfdi(gfdi::MSG_RESPONSE, &payload).await?;
+            }
+            gfdi::MSG_SYSTEM_EVENT => {
+                if let Some(ev) = gfdi::parse_system_event(&body) {
+                    self.events.push(ev);
+                }
+                self.reply_status(gfdi::MSG_SYSTEM_EVENT, gfdi::STATUS_ACK).await?;
+            }
+            gfdi::MSG_CANCEL_TRANSFER => {
+                if let Ok(c) = gfdi::parse_cancel_transfer(&body) {
+                    self.cancels.push(c);
+                }
+                self.reply_status(gfdi::MSG_CANCEL_TRANSFER, gfdi::STATUS_ACK).await?;
+            }
+            gfdi::MSG_FILE_TRANSFER_DATA => {
+                self.on_file_block(&body).await?;
+            }
+            gfdi::MSG_COMPRESSED_DATA => {
+                self.on_compressed_block(&body).await?;
+            }
+            gfdi::MSG_PROTOBUF_REQUEST | gfdi::MSG_PROTOBUF_RESPONSE => {
+                let frame = gfdi::parse_protobuf_frame(msg_type, &body)?;
+                let mut ack = Vec::with_capacity(9);
+                ack.extend_from_slice(&frame.request_id.to_le_bytes());
+                ack.extend_from_slice(&frame.data_offset.to_le_bytes());
+                ack.push(0); // chunkStatus OK
+                ack.push(0); // statusCode OK
+                self.reply_response(msg_type, gfdi::STATUS_ACK, &ack).await?;
+            }
+            other => {
+                // 其余一律回 5000 ACK
+                self.reply_status(other, gfdi::STATUS_ACK).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reply_status(&mut self, ref_ty: u16, status: u8) -> Result<(), String> {
+        let frame = gfdi::response_frame(ref_ty, status, &[]);
+        let (_, payload) = gfdi::decode_frame(&frame)?;
+        self.send_gfdi(gfdi::MSG_RESPONSE, &payload).await
+    }
+
+    /// 发一个 5000 响应：`data` 是 5000 的 data 部分（不含 ref/status）。
+    async fn reply_response(&mut self, ref_ty: u16, status: u8, extra: &[u8]) -> Result<(), String> {
+        let payload = gfdi::build_status_response(ref_ty, status, extra);
+        self.send_gfdi(gfdi::MSG_RESPONSE, &payload).await
+    }
+
+    fn on_response(&mut self, body: &[u8]) {
+        let Ok((ref_ty, status, data)) = gfdi::parse_status_response(body) else {
+            return;
+        };
+        let resp = match ref_ty {
+            gfdi::MSG_DOWNLOAD_REQUEST => Response::Download(gfdi::parse_download_response(data)),
+            gfdi::MSG_FILTER => Response::Filter(gfdi::parse_filter_response(data).unwrap_or(false)),
+            gfdi::MSG_FILE_TRANSFER_DATA => {
+                if data.len() >= 4 {
+                    let offset = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    Response::FileTransfer { status, offset }
+                } else {
+                    Response::Status { ref_type: ref_ty, status, data: data.to_vec() }
+                }
+            }
+            gfdi::MSG_COMPRESSED_DATA => {
+                let seq = data.first().copied().unwrap_or(0);
+                let st = data.get(1).copied().unwrap_or(status);
+                Response::Compressed { seq, status: st }
+            }
+            gfdi::MSG_SUPPORTED_FILE_TYPES_REQ => {
+                Response::SupportedFileTypes(gfdi::parse_supported_file_types(data))
+            }
+            gfdi::MSG_SET_FILE_FLAG | gfdi::MSG_SYSTEM_EVENT | gfdi::MSG_DEVICE_INFORMATION => {
+                Response::Status { ref_type: ref_ty, status, data: data.to_vec() }
+            }
+            _ => Response::Other { ref_type: ref_ty, status },
+        };
+        self.responses.push_back(resp);
+    }
+
+    async fn on_file_block(&mut self, body: &[u8]) -> Result<(), String> {
+        // 设备→主机还是主机→设备？主机在下载时只收设备发来的 5004。
+        let Some(rx) = self.file_rx.as_mut() else {
+            self.reply_status(gfdi::MSG_FILE_TRANSFER_DATA, gfdi::STATUS_ERROR).await?;
+            return Ok(());
+        };
+        let data = rx.feed_standard(body);
+        let status = data[0];
+        let extra = &data[1..];
+        // 完成后不在此清除 file_rx：留给 wait_download 取走完整数据并复位状态。
+        self.reply_response(gfdi::MSG_FILE_TRANSFER_DATA, status, extra).await?;
+        Ok(())
+    }
+
+    async fn on_compressed_block(&mut self, body: &[u8]) -> Result<(), String> {
+        let Some(rx) = self.compressed_rx.as_mut() else {
+            self.reply_response(gfdi::MSG_COMPRESSED_DATA, gfdi::STATUS_ERROR, &[0, 1])
+                .await?;
+            return Ok(());
+        };
+        let ack = rx.feed(body);
+        // 同上：完成状态由 wait_download 消费，避免 ACK 写完就把数据清掉
+        self.reply_response(gfdi::MSG_COMPRESSED_DATA, gfdi::STATUS_ACK, &ack)
+            .await?;
+        Ok(())
+    }
+
+    /// 从响应队列里找第一个满足 `pred` 的响应（顺带丢弃前面的）。
+    pub fn take_response(&mut self, pred: impl Fn(&Response) -> bool) -> Option<Response> {
+        let idx = self.responses.iter().position(|r| pred(r))?;
+        let r = self.responses.remove(idx);
+        r
+    }
+
+    pub fn responses_mut(&mut self) -> &mut VecDeque<Response> {
+        &mut self.responses
+    }
+
+    pub fn events(&self) -> &[(u8, u8)] {
+        &self.events
+    }
+
+    pub fn cancels(&self) -> &[gfdi::CancelTransfer] {
+        &self.cancels
+    }
+
+    pub fn pending_file(&self) -> Option<&FileReceiver> {
+        self.file_rx.as_ref()
+    }
+
+    pub fn pending_compressed(&self) -> Option<&CompressedReceiver> {
+        self.compressed_rx.as_ref()
+    }
+
+    pub fn current_file_index(&self) -> Option<u16> {
+        self.current_file.as_ref().map(|c| c.file_index)
+    }
+
+    // ---- 握手 ---------------------------------------------------------
+
+    /// 完整握手：`CLOSE_ALL_REQ` → 等 `CLOSE_ALL_RESP` → `REGISTER_ML(GFDI)` → 等 handle。
+    pub async fn handshake(&mut self, timeout: Duration) -> Result<(), String> {
+        self.send_control(&gfdi::close_all_request())
+            .await
+            .map_err(|e| format!("发送 CLOSE_ALL 失败: {e}"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut got_close_all = false;
+        while tokio::time::Instant::now() < deadline && !got_close_all {
+            let _ = self.poll_once(Duration::from_millis(200)).await;
+            while let Some(c) = self.control.pop_front() {
+                if matches!(c, ControlMessage::CloseAllResponse) {
+                    got_close_all = true;
+                }
+            }
+        }
+        if !got_close_all {
+            return Err(format!(
+                "等待 CLOSE_ALL 响应超时（{} 秒）：设备可能仍被手机或其他客户端占用",
+                timeout.as_secs()
+            ));
+        }
+        self.register_service(gfdi::SERVICE_GFDI, false, timeout).await?;
+        Ok(())
+    }
+
+    /// 注册一个服务并等待 handle；成功后若是 GFDI 记录 `gfdi_handle`。
+    pub async fn register_service(
+        &mut self,
+        service: u16,
+        reliable: bool,
+        timeout: Duration,
+    ) -> Result<u8, String> {
+        self.send_control(&gfdi::register_ml_request(service, reliable))
+            .await
+            .map_err(|e| format!("发送 REGISTER_ML 失败: {e}"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut handle = None;
+        while tokio::time::Instant::now() < deadline && handle.is_none() {
+            let _ = self.poll_once(Duration::from_millis(200)).await;
+            while let Some(c) = self.control.pop_front() {
+                if let ControlMessage::RegisterResponse { service: s, status, handle: h } = c {
+                    if s == service as i16 {
+                        if status == 0 {
+                            handle = Some(h);
+                        } else {
+                            return Err(format!("服务 {service} 注册被拒绝（status={status}）"));
+                        }
+                    }
+                }
+            }
+        }
+        let handle = handle.ok_or_else(|| format!("注册服务 {service} 超时"))?;
+        if service == gfdi::SERVICE_GFDI {
+            self.gfdi_handle = Some(handle);
+        }
+        Ok(handle)
+    }
+
+    // ---- 常用请求 -----------------------------------------------------
+
+    /// 5002 DOWNLOAD_REQUEST：请求下载 `file_index`（从 0 开始，NEW）。
+    pub async fn request_download(&mut self, file_index: u16, expected_size: usize) -> Result<(), String> {
+        let req = gfdi::build_download_request(file_index, 0, gfdi::REQ_NEW, 0, 0, false);
+        self.file_rx = Some(FileReceiver::new(expected_size));
+        self.compressed_rx = None;
+        self.current_file = Some(CurrentTransfer {
+            file_index,
+            expected_size,
+            started: std::time::Instant::now(),
+        });
+        // 清掉旧的下载响应，避免误判
+        self.responses.retain(|r| !matches!(r, Response::Download(_)));
+        self.send_gfdi(gfdi::MSG_DOWNLOAD_REQUEST, &req).await
+    }
+
+    /// 请求下载目录（索引 0）；目录大小未知时用 64KB 上限接收。
+    pub async fn request_directory(&mut self) -> Result<(), String> {
+        self.request_download(gfdi::FILE_INDEX_DIRECTORY, 0).await
+    }
+
+    /// 继续下载（CONTINUE）——用于断点续传；暂支持从 0 重试。
+    pub async fn request_download_continue(&mut self, file_index: u16, offset: u32, expected_size: usize) -> Result<(), String> {
+        let req = gfdi::build_download_request(file_index, offset, gfdi::REQ_CONTINUE, 0, 0, false);
+        self.file_rx = Some(FileReceiver::new(expected_size));
+        self.compressed_rx = None;
+        self.current_file = Some(CurrentTransfer {
+            file_index,
+            expected_size,
+            started: std::time::Instant::now(),
+        });
+        self.send_gfdi(gfdi::MSG_DOWNLOAD_REQUEST, &req).await
+    }
+
+    /// 5007 FILTER。
+    pub async fn set_filter(&mut self, filter: u8) -> Result<(), String> {
+        self.send_gfdi(gfdi::MSG_FILTER, &gfdi::build_filter_request(filter)).await
+    }
+
+    /// 5031 SUPPORTED_FILE_TYPES_REQ。
+    pub async fn request_supported_file_types(&mut self) -> Result<(), String> {
+        self.send_gfdi(gfdi::MSG_SUPPORTED_FILE_TYPES_REQ, &gfdi::build_supported_file_types_request())
+            .await
+    }
+
+    /// 5008 SET_FILE_FLAG（归档）。
+    pub async fn set_file_flag(&mut self, file_index: u16, flag: u8) -> Result<(), String> {
+        self.send_gfdi(
+            gfdi::MSG_SET_FILE_FLAG,
+            &gfdi::build_set_file_flag_request(file_index, flag),
+        )
+        .await
+    }
+
+    /// 5030 SYSTEM_EVENT（如 SYNC_COMPLETE）。
+    pub async fn send_system_event(&mut self, event_type: u8, value: u8) -> Result<(), String> {
+        self.send_gfdi(gfdi::MSG_SYSTEM_EVENT, &gfdi::build_system_event(event_type, value)).await
+    }
+
+    /// 5022 CANCEL 当前传输。
+    pub async fn cancel_current(&mut self) -> Result<(), String> {
+        let Some(cur) = self.current_file.take() else {
+            return Ok(());
+        };
+        let completed = self.file_rx.as_ref().map(|r| r.data.len() as u32).unwrap_or(0);
+        let _ = cur;
+        self.file_rx = None;
+        self.compressed_rx = None;
+        let mut payload = Vec::with_capacity(7);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&completed.to_le_bytes());
+        self.send_gfdi(gfdi::MSG_CANCEL_TRANSFER, &payload).await
+    }
+
+    /// 发 5043 PROTOBUF_REQUEST（单帧；大消息暂不分片到 64KB 内）。
+    pub async fn send_protobuf_request(&mut self, proto: &[u8]) -> Result<u16, String> {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let payload = gfdi::build_protobuf_payload(id, 0, proto.len() as u32, proto);
+        self.send_gfdi(gfdi::MSG_PROTOBUF_REQUEST, &payload).await?;
+        Ok(id)
+    }
+
+    /// 在总超时内等待某个响应/状态；期间持续 poll。
+    pub async fn wait_for<T>(
+        &mut self,
+        timeout: Duration,
+        mut f: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(v) = f(self) {
+            return Some(v);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let _ = self.poll_once(Duration::from_millis(50)).await;
+            if let Some(v) = f(self) {
+                return Some(v);
+            }
+        }
+        f(self)
+    }
+
+    /// 等某个 GFDI 响应（5000），返回后从队列移除。
+    pub async fn wait_response(
+        &mut self,
+        timeout: Duration,
+        pred: impl Fn(&Response) -> bool,
+    ) -> Option<Response> {
+        self.wait_for(timeout, |link| link.take_response(|r| pred(r))).await
+    }
+
+    /// 等当前文件/压缩接收器完成，返回完整字节。
+    pub async fn wait_download(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(rx) = &self.file_rx {
+                let expected = self
+                    .current_file
+                    .as_ref()
+                    .map(|c| c.expected_size)
+                    .filter(|e| *e > 0)
+                    .unwrap_or(rx.file_size);
+                if expected > 0 && rx.data.len() >= expected {
+                    let data = rx.data.clone();
+                    self.file_rx = None;
+                    self.current_file = None;
+                    return Ok(data);
+                }
+            }
+            if let Some(rx) = &self.compressed_rx {
+                if rx.complete() {
+                    let data = rx.data.clone();
+                    self.compressed_rx = None;
+                    self.current_file = None;
+                    return Ok(data);
+                }
+            }
+            if self.file_rx.is_none() && self.compressed_rx.is_none() {
+                return match self.current_file.take() {
+                    Some(cur) => Err(format!(
+                        "文件 {} 传输未完成（收到 0 字节）",
+                        cur.file_index
+                    )),
+                    None => Err("没有进行中的下载".to_string()),
+                };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("等待文件下载超时（{} 秒）", timeout.as_secs()));
+            }
+            self.poll_once(Duration::from_millis(100)).await?;
+        }
+    }
+
+    /// 等目录下载完成并返回目录数据（未知大小，用目录项计数/超时结束）。
+    pub async fn wait_directory(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        // 目录下载：收到 5002 响应里有 maxFileSize，但我们先拿到 FileReceiver 的 data_len 增长；
+        // 由调用方（BleSession）用 DownloadResponse.max_file_size 设定期望值。
+        self.wait_download(timeout).await
+    }
+}
+
+/// 设备→主机 5000 响应里的 `data` 打包：设备信息应答要求整段（见 gfdi 文档）。
+fn build_device_info_reply(info: &DeviceInformation) -> Vec<u8> {
+    let full = gfdi::build_device_information_response(info, "GarminWong", "garminwong", "desktop");
+    // build_device_information_response 已含 ref(5024)+status(0)；这里去掉前 3 字节（ref/status）
+    if full.len() > 3 {
+        full[3..].to_vec()
+    } else {
+        full
+    }
+}
+
+fn local_utc_offset_secs() -> i32 {
+    use chrono::Offset;
+    chrono::Local::now().offset().fix().local_minus_utc()
+}
+
+/// poll_once 的占位返回类型（保留扩展）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    Data,
+}
+
+// ---------------------------------------------------------------------------
+// 高层会话：握手 → 信息 → 目录 → 下载 → 归档
+// ---------------------------------------------------------------------------
+
+/// 一次 BLE 同步的选项。
+#[derive(Debug, Clone)]
+pub struct BleSyncOptions {
+    /// 只下载这些 FIT_TYPE（如 `FIT_TYPE_4`）；空 = 默认（activity/monitor/sleep/hrv/...）
+    pub fit_types: Vec<String>,
+    /// 单文件最大字节（防止异常设备）
+    pub max_file_bytes: usize,
+    /// 单个文件下载超时
+    pub download_timeout: Duration,
+    /// 下载完是否发 5008 ARCHIVE 让设备释放空间（Gadgetbridge 默认行为）
+    pub archive_after: bool,
+}
+
+impl Default for BleSyncOptions {
+    fn default() -> Self {
+        Self {
+            fit_types: Vec::new(),
+            max_file_bytes: 64 * 1024 * 1024,
+            download_timeout: Duration::from_secs(120),
+            archive_after: true,
+        }
+    }
+}
+
+/// BLE 同步产出：设备信息 + 下载到的 FIT 文件（内存）。
+#[derive(Debug, Clone)]
+pub struct BleDownloaded {
+    pub device: DeviceInfo,
+    pub file_name: String,
+    pub fit_type: String,
+    pub data_type: String,
+    pub data: Vec<u8>,
+}
+
+/// 默认同步的 FIT 类型（与 Gadgetbridge FILE_TYPES_TO_PROCESS 对齐）。
+pub const DEFAULT_FIT_SUBTYPES: &[u8] = &[4, 32, 44, 49, 68, 73];
+
+impl BleSyncOptions {
+    fn wants(&self, entry: &DirectoryEntry) -> bool {
+        if entry.data_type != 128 {
+            return false;
+        }
+        if self.fit_types.is_empty() {
+            return DEFAULT_FIT_SUBTYPES.contains(&entry.sub_type);
+        }
+        let label = format!("FIT_TYPE_{}", entry.sub_type);
+        self.fit_types.iter().any(|t| t.eq_ignore_ascii_case(&label) || t.eq_ignore_ascii_case(&entry.file_type_label()))
+    }
+}
+
+impl DirectoryEntry {
+    /// `FIT_TYPE_x` 形式的类型名（用于过滤与发布 payload）。
+    pub fn file_type_label(&self) -> String {
+        format!("FIT_TYPE_{}", self.sub_type)
+    }
+}
+
+/// BLE 会话：把「连接后的握手→设备信息→目录→逐文件下载」串起来。
+pub struct BleSession {
+    pub link: BleLink,
+    pub options: BleSyncOptions,
+    /// 设备信息（握手后从 5024 或兜底默认得到）
+    pub info: DeviceInformation,
+    pub directory: Vec<DirectoryEntry>,
+    pub supported_types: Vec<gfdi::SupportedFileType>,
+    /// 进度回调（下载了哪个文件）
+    pub on_progress: Option<Box<dyn FnMut(&str) + Send>>,
+}
+
+impl BleSession {
+    pub fn new(link: BleLink, options: BleSyncOptions) -> Self {
+        Self {
+            link,
+            options,
+            info: DeviceInformation {
+                protocol_version: 0,
+                product_number: 0,
+                unit_number: 0,
+                software_version: 0,
+                max_packet_size: 0,
+                bluetooth_name: String::new(),
+                device_name: String::new(),
+                device_model: String::new(),
+            },
+            directory: Vec::new(),
+            supported_types: Vec::new(),
+            on_progress: None,
+        }
+    }
+
+    fn progress(&mut self, msg: &str) {
+        if let Some(cb) = self.on_progress.as_mut() {
+            cb(msg);
+        }
+    }
+
+    /// 握手 + 拉取 5031 支持类型（不阻塞）。
+    pub async fn start(&mut self, timeout: Duration) -> Result<(), String> {
+        self.link.handshake(timeout).await?;
+        // 发 5031，并在等待期间收集 5024/5052 等
+        let _ = self.link.request_supported_file_types().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let _ = self.link.poll_once(Duration::from_millis(100)).await;
+            if let Some(Response::SupportedFileTypes(_)) = self
+                .link
+                .responses_mut()
+                .iter()
+                .find(|r| matches!(r, Response::SupportedFileTypes(_)))
+            {
+                break;
+            }
+            if self.link.device_info.is_some() {
+                // 设备信息通常紧接着来；不强求，继续等满一些短时间
+            }
+        }
+        if let Some(Response::SupportedFileTypes(res)) = self
+            .link
+            .take_response(|r| matches!(r, Response::SupportedFileTypes(_)))
+        {
+            self.supported_types = res.unwrap_or_else(|_| gfdi::fallback_file_types());
+        } else {
+            self.supported_types = gfdi::fallback_file_types();
+        }
+        if let Some(info) = self.link.device_info.clone() {
+            self.info = info;
+        }
+        Ok(())
+    }
+
+    /// 设备信息（用于生成 DeviceInfo）。若设备未推送 5024，用蓝牙名/默认值。
+    pub fn device_info(&self) -> DeviceInfo {
+        let serial = {
+            let s = self.info.serial();
+            if s.is_empty() || s == "0" {
+                // 兜底：用蓝牙名（不含空格）
+                let n: String = self
+                    .link
+                    .transport()
+                    .name()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if n.is_empty() { "ble-device".to_string() } else { n }
+            } else {
+                s
+            }
+        };
+        let model = if !self.info.device_model.is_empty() {
+            self.info.device_model.clone()
+        } else if !self.info.device_name.is_empty() {
+            self.info.device_name.clone()
+        } else {
+            self.link.transport().name()
+        };
+        let firmware = if self.info.software_version != 0 {
+            self.info.firmware()
+        } else {
+            String::new()
+        };
+        DeviceInfo {
+            serial,
+            model,
+            firmware,
+            source: "ble".to_string(),
+        }
+    }
+
+    /// 拉取并解析目录（索引 0）。
+    pub async fn fetch_directory(&mut self, timeout: Duration) -> Result<Vec<DirectoryEntry>, String> {
+        let _ = self.link.set_filter(gfdi::FILTER_DEFAULT).await;
+        let _ = self.link.poll_once(Duration::from_millis(150)).await;
+        self.link.request_directory().await?;
+        // 等 5002 响应拿到 max_file_size
+        let resp = self
+            .link
+            .wait_response(timeout, |r| matches!(r, Response::Download(_)))
+            .await
+            .ok_or_else(|| "等待目录下载响应超时".to_string())?;
+        let max_file_size = match resp {
+            Response::Download(Ok(d)) => {
+                if let Some(cur) = self.link.current_file_mut() {
+                    cur.expected_size = d.max_file_size as usize;
+                }
+                if let Some(rx) = self.link.file_rx.as_mut() {
+                    rx.file_size = d.max_file_size as usize;
+                }
+                d.max_file_size as usize
+            }
+            Response::Download(Err(e)) => return Err(e),
+            _ => 0,
+        };
+        if max_file_size == 0 {
+            return Ok(Vec::new());
+        }
+        let data = self.link.wait_download(timeout).await?;
+        let entries = gfdi::parse_directory(&data);
+        self.directory = entries.clone();
+        Ok(entries)
+    }
+
+    /// 完整同步：返回所有下载的 FIT 文件。
+    pub async fn sync_all(&mut self, timeout: Duration) -> Result<Vec<BleDownloaded>, String> {
+        self.start(timeout).await?;
+        let dir = self.fetch_directory(timeout).await?;
+        self.progress(&format!("目录共 {} 项", dir.len()));
+        let device = self.device_info();
+        let mut out = Vec::new();
+        for entry in dir {
+            if !entry.is_fit() || !self.options.wants(&entry) {
+                continue;
+            }
+            if entry.file_size as usize > self.options.max_file_bytes {
+                self.progress(&format!(
+                    "跳过 {}（{} 字节超过上限）",
+                    entry.file_name(),
+                    entry.file_size
+                ));
+                continue;
+            }
+            let name = entry.file_name();
+            self.progress(&format!("下载 {name}（{} 字节）", entry.file_size));
+            match self.download_entry(&entry, timeout).await {
+                Ok(data) => {
+                    let fit_type = entry.file_type_label();
+                    out.push(BleDownloaded {
+                        device: device.clone(),
+                        file_name: name,
+                        fit_type: fit_type.clone(),
+                        data_type: fit_type_data_type(&fit_type),
+                        data,
+                    });
+                    if self.options.archive_after {
+                        let _ = self.link.set_file_flag(entry.file_index, gfdi::FILE_FLAG_ARCHIVE).await;
+                        let _ = self.link.poll_once(Duration::from_millis(100)).await;
+                    }
+                }
+                Err(e) => {
+                    self.progress(&format!("下载 {name} 失败: {e}"));
+                    let _ = self.link.cancel_current().await;
+                }
+            }
+        }
+        let _ = self
+            .link
+            .send_system_event(gfdi::EVENT_SYNC_COMPLETE, 0)
+            .await;
+        Ok(out)
+    }
+
+    /// 下载单个目录项：发 5002 → 等响应 → 收 5004/5054 块 → 返回字节。
+    pub async fn download_entry(&mut self, entry: &DirectoryEntry, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.link.request_download(entry.file_index, entry.file_size as usize).await?;
+        let resp = self
+            .link
+            .wait_response(timeout, |r| matches!(r, Response::Download(_)))
+            .await
+            .ok_or_else(|| "等待下载请求响应超时".to_string())?;
+        let expected = match resp {
+            Response::Download(Ok(d)) => d.max_file_size as usize,
+            Response::Download(Err(e)) => return Err(e),
+            _ => 0,
+        };
+        let expected = if expected == 0 { entry.file_size as usize } else { expected };
+        if let Some(cur) = self.link.current_file_mut() {
+            cur.expected_size = expected;
+        }
+        if let Some(rx) = self.link.file_rx.as_mut() {
+            rx.file_size = expected;
+        }
+        if expected == 0 {
+            return Ok(Vec::new());
+        }
+        let data = self.link.wait_download(timeout).await?;
+        if data.len() != expected {
+            return Err(format!("文件大小不符: 期望 {expected}，收到 {}", data.len()));
+        }
+        Ok(data)
+    }
+
+    fn link_current_mut(&mut self) -> Option<&mut CurrentTransfer> {
+        self.link.current_file_mut()
+    }
+}
+
+impl BleLink {
+    fn current_file_mut(&mut self) -> Option<&mut CurrentTransfer> {
+        self.current_file.as_mut()
+    }
+}
+
+/// 把下载到的 BLE 文件转成 `FitFile`（路径用文件名占位，供发布流程复用）。
+pub fn downloaded_to_fit_file(d: &BleDownloaded) -> FitFile {
+    FitFile {
+        device: d.device.clone(),
+        path: std::path::PathBuf::from(&d.file_name),
+        file_name: d.file_name.clone(),
+        fit_type: d.fit_type.clone(),
+        data_type: d.data_type.clone(),
+        size: d.data.len() as u64,
+        modified: None,
+    }
+}
+
+/// A tiny helper to build a MockDevice suitable for tests / `--mock` demo.
+pub fn mock_device() -> gfdi::MockDevice {
+    let info = DeviceInformation {
+        protocol_version: 150,
+        product_number: 3277,
+        unit_number: 3883393071,
+        software_version: 1920,
+        max_packet_size: 4096,
+        bluetooth_name: "Garmin fenix 7".to_string(),
+        device_name: "fenix7".to_string(),
+        device_model: "fenix 7".to_string(),
+    };
+    let mut files = Vec::new();
+    for (i, (sub, name)) in [(4u8, "ACTIVITY"), (49, "SLEEP"), (68, "HRV_STATUS")]
+        .iter()
+        .enumerate()
+    {
+        let entry = DirectoryEntry {
+            file_index: (i + 1) as u16,
+            data_type: 128,
+            sub_type: *sub,
+            file_number: (i + 1) as u16,
+            specific_flags: 0,
+            file_flags: 0,
+            file_size: 0,
+            file_date: 1_100_000_000 + i as u32 * 86400,
+        };
+        let _ = name;
+        let mut data = vec![0u8; 300];
+        data[0] = 14;
+        data[8..12].copy_from_slice(b".FIT");
+        data[12..14].copy_from_slice(b"\0\0");
+        let _ = sub;
+        files.push(gfdi::MockFile {
+            entry: DirectoryEntry { file_size: data.len() as u32, ..entry },
+            data,
+        });
+    }
+    gfdi::MockDevice::new(info, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handshake_directory_download_mock_device() {
+        let dev = mock_device();
+        let transport: Arc<dyn BleTransport> = Arc::new(MockTransport::new(dev));
+        let mut link = BleLink::new(transport).await;
+        link.handshake(Duration::from_secs(3)).await.expect("handshake");
+        assert!(link.gfdi_handle().is_some());
+
+        // 5031 支持类型
+        link.request_supported_file_types().await.unwrap();
+        let resp = link
+            .wait_response(Duration::from_secs(3), |r| matches!(r, Response::SupportedFileTypes(_)))
+            .await
+            .expect("supported types response");
+        match resp {
+            Response::SupportedFileTypes(Ok(types)) => {
+                assert!(types.iter().any(|t| t.name == "FIT_TYPE_4"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 目录
+        let mut session = BleSession::new(link, BleSyncOptions::default());
+        let dir = session.fetch_directory(Duration::from_secs(3)).await.expect("directory");
+        assert_eq!(dir.len(), 3);
+        assert_eq!(dir[0].sub_type, 4);
+
+        // 下载第一个文件
+        let data = session
+            .download_entry(&dir[0], Duration::from_secs(3))
+            .await
+            .expect("download");
+        assert_eq!(data.len(), 300);
+        assert_eq!(&data[8..12], b".FIT");
+    }
+
+    #[tokio::test]
+    async fn low_mtu_fragments_survive() {
+        let dev = mock_device().with_low_mtu();
+        let transport: Arc<dyn BleTransport> = Arc::new(MockTransport::new(dev));
+        let mut link = BleLink::new(transport).await;
+        assert_eq!(link.max_write(), 20);
+        link.handshake(Duration::from_secs(3)).await.expect("handshake");
+        let mut session = BleSession::new(link, BleSyncOptions::default());
+        let dir = session.fetch_directory(Duration::from_secs(5)).await.expect("directory");
+        assert_eq!(dir.len(), 3);
+        let data = session.download_entry(&dir[1], Duration::from_secs(5)).await.expect("download");
+        assert_eq!(data.len(), 300);
+    }
+
+    #[tokio::test]
+    async fn sync_all_returns_files_and_archives() {
+        let dev = mock_device();
+        let transport: Arc<dyn BleTransport> = Arc::new(MockTransport::new(dev));
+        let link = BleLink::new(transport).await;
+        let mut session = BleSession::new(link, BleSyncOptions::default());
+        let files = session.sync_all(Duration::from_secs(5)).await.expect("sync_all");
+        assert_eq!(files.len(), 3); // 4（活动）/49（睡眠）/68（HRV）均在默认类型中
+        assert_eq!(files[0].fit_type, "FIT_TYPE_4");
+        assert_eq!(files[1].fit_type, "FIT_TYPE_49");
+        assert_eq!(files[2].fit_type, "FIT_TYPE_68");
+        assert_eq!(files[0].device.source, "ble");
+        assert_eq!(files[0].device.serial, "3883393071");
+    }
+}

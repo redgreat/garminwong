@@ -1,0 +1,32 @@
+{
+  "mqtt": {
+    "broker": "127.0.0.1",
+    "port": 1883,
+    "user": "",
+    "password": "",
+    "client_id": "garminwong",
+    "topic_prefix": "garmin",
+    "keepalive_secs": 60
+  },
+  "source": {
+    "usb": true,
+    "express_cache": true,
+    "express_cache_dir": "",
+    "ble": false,
+    "ble_name": "",
+    "ble_mac": "",
+    "ble_archive": true
+  },
+  "sync": {
+    "chunk_bytes": 5120,
+    "max_packet_bytes": 10240,
+    "state_dir": "",
+    "publish_mode": "both",
+    "fit_types": []
+  },
+  "gui": {
+    "width": 940.0,
+    "height": 660.0,
+    "close_to_tray": true
+  }
+}

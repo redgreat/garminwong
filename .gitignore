@@ -209,3 +209,5 @@ __marimo__/
 .DS_Store
 conf/config.yml
 garmin_session
+# WorkBuddy 本地工作记忆（不纳入仓库）
+.workbuddy-ai/

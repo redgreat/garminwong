@@ -1,0 +1,108 @@
+# GarminWong 桌面客户端（Rust）
+
+直接从佳明设备抽取 FIT 文件，只发布到 MQTT；**不登录 Garmin Connect、不导入 Garmin Connect、不写数据库**。
+整体方案见 `../doc/device-sync-plan.md`，BLE 协议见 `../doc/garmin-ble-protocol.md`。
+
+## 当前进度
+
+- [x] 配置（`~/.config/GarminWong/config.json` 或 `--config`，字段全部可缺省）
+- [x] 数据源：Garmin Express 本地缓存（`Upload/FIT_TYPE_x/*.fit`）
+- [x] 数据源：USB 大容量存储（扫描卷上的 `GARMIN/GarminDevice.xml`，按声明的 FIT 目录读取）
+- [x] 数据源：BLE 直连（ML/MLR 传输 + GFDI 目录/文件下载状态机，含压缩 5054 与 MockDevice 全链路）
+- [x] FIT 完整解析（definition/data/compressed timestamp）+ sha256 幂等
+- [x] 归一化 JSON（`fit.index`、`activity.summary`、`activity.track`、`monitor.samples`、`sleep.stages`、`sleep.summary`、`hrv.summary`、`fit.meta`）
+- [x] MQTT 发布：`fit.begin / fit.chunk / fit.end`，QoS 1 等 PUBACK，失败消息落 spool 重放；retained 状态 `online/offline`
+- [x] 本地同步状态（`state.json`，按内容 sha256 去重）
+- [x] 图形界面（egui/eframe）与托盘（Windows/macOS，关闭窗口收进托盘）
+- [x] MQTT broker 端到端联调（`tests/mini_broker.py` + `tests/e2e_mqtt.py`）
+
+> 真机 BLE 尚未联调（本机无支持 BLE 的佳明手表）；已用 `MockDevice` 覆盖完整 ML/MLR + GFDI 报文链路。
+> GUI 已验证可正常启动且无 panic，窗口按钮与托盘菜单交互未做自动化验证。
+
+## 构建与测试
+
+```bash
+cd app
+export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+cargo test --offline
+cargo build --offline
+cargo build --release
+python3 tests/e2e_mqtt.py     # 真实 TCP MQTT 端到端联调（使用 tests/mini_broker.py）
+```
+
+二进制：`target/debug/garminwong` 或 `target/release/garminwong`。
+
+## 打包与发布
+
+打标签即可触发 GitHub Actions 打包并创建 Release（参考 `racewong` 的发布流程）：
+
+```bash
+# 打标签 + 推送（版本号同步到 app/Cargo.toml）
+./script/release.sh --version v0.1.0
+
+# 只在本地构建当前平台的安装包（macOS 产出 .dmg + .pkg）
+./script/release.sh --build-only --out-dir dist
+
+# Windows 本地打包
+pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
+```
+
+- 工作流：`.github/workflows/release.yml`（tag `v*` 触发），矩阵构建
+  **macOS aarch64（Apple Silicon）**、**Windows x86_64**、**Linux x86_64**；
+  `.github/workflows/ci.yml` 在 push / PR 上跑 `cargo test`。
+- 产物：`garminwong-<ver>-macos-aarch64.dmg` / `.pkg`、`garminwong-<ver>-windows-x86_64.zip`、
+  `garminwong-<ver>-linux-x86_64.tar.gz`（以及 `.deb`）。
+- macOS 包是 **ad-hoc 签名、未公证**：首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」，
+  或执行 `xattr -dr com.apple.quarantine "/Applications/GarminWong 同步.app"`。
+- 应用图标由 `app/assets/make_icon.py` 生成（纯标准库，无第三方依赖）：
+  `icon.png`（1024 主图）、`icon256.png`（窗口/托盘）、`icon.ico`（Windows）。
+  改完设计后重新执行 `python3 app/assets/make_icon.py` 即可。
+
+## 命令
+
+```bash
+garminwong [--config <path>]                          # 启动图形界面（默认）
+garminwong [--config <path>] gui                      # 启动图形界面
+garminwong [--config <path>] scan [--json]            # 扫描缓存/U盘设备和 FIT 文件
+garminwong [--config <path>] ble-scan [--json]        # 扫描 BLE 蓝牙设备（标注 [佳明]）
+garminwong [--config <path>] check                    # 只做 MQTT 连接自检（CONNACK）
+garminwong [--config <path>] sync [--dry-run]         # 同步缓存/U盘 FIT 到 MQTT
+garminwong [--config <path>] ble-sync [--mock] [--dry-run] [设备名]
+                                                      # BLE 直连同步；--mock 使用模拟设备演示
+garminwong [--config <path>] init-config              # 写入示例配置
+garminwong help
+```
+
+`ble-sync` 筛选参数：`source.ble_name`（设备名子串）与 `source.ble_mac`（btleplug Peripheral id）。
+同步前需关闭手机上的 Garmin Connect / 蓝牙，避免占用设备的单个 BLE 连接。
+
+## 配置
+
+默认路径：macOS `~/Library/Application Support/GarminWong/config.json`，
+Linux `~/.config/GarminWong/config.json`，Windows `%APPDATA%\GarminWong\config.json`。
+可用 `--config <path>` 指定，示例见 `conf/config.json.example`（也可 `garminwong init-config` 生成）。
+
+- `mqtt.broker` 为空时 `check/sync` 会直接报配置不完整。
+- `sync.chunk_bytes` 默认 5120（base64 后约 6.8 KB，加信封 < 10 KB）；`max_packet_bytes` 默认 10240。
+- `sync.publish_mode`：`raw`（仅原始 FIT）、`normalized`（仅归一化 JSON）、`both`（默认，两者都发）。
+- `sync.fit_types`：FIT 类型白名单（如 `["FIT_TYPE_4", "FIT_TYPE_49"]`）；留空使用默认集合。
+- `source.express_cache_dir` 留空时使用系统默认 Garmin Connect 缓存目录。
+- `source.ble` 默认 `false`；`source.ble_archive` 默认 `true`（同步完成后给文件打 ARCHIVE 标志 `0x10`）。
+- `gui.close_to_tray` 默认 `true`；关闭窗口收进托盘，通过托盘菜单「退出」或「显示主窗口」控制。
+- 测试 USB 源可用 `GARMINWONG_USB_ROOTS=/path/a:/path/b` 指定扫描根目录。
+
+## MQTT 契约（`gw.device.v1`）
+
+- Topic：`{prefix}/{serial}/data`（QoS 1）、`{prefix}/{serial}/status`（retained，`online`/`offline`）。
+- Envelope：`schema`、`msg_id`、`device{serial, model, firmware, source}`、`type`、`file_key`、`synced_at`、`payload`。
+- 原始模式（`raw` 或 `both`）：
+  - `fit.begin`：`file_key(sha256)`、`file_name`、`fit_type`、`data_type`、`size`、`sha256`、`chunk_count`、`chunk_bytes`。
+  - `fit.chunk`：`file_key`、`index`、`total`、`data`（base64 原始 FIT 分片）。
+  - `fit.end`：`file_key`、`sha256`、`chunk_count`（提交标记）。
+  - 消费端按 `index` 重组后校验 `sha256`；重复发布按 `file_key` 幂等。
+- 归一化模式（`normalized` 或 `both`）：
+  - `fit.index`：文件索引（含 `file_key`、`file_name`、`fit_type`、`data_type`、`size`、`sha256`、归一化消息类型列表）。
+  - `activity.summary`（session 18 / activity 34）、`activity.track`（record 20：时间/经纬度/海拔/心率/速度/踏频/功率/温度）、
+    `monitor.samples`（monitoring 103/104、stress 275、spo2 269、respiration 297）、
+    `sleep.stages` / `sleep.summary`（event 21，event=74）、`hrv.summary`、`fit.meta`（兜底）。
+  - 大数组按 `max_packet_bytes / 2` 预算自动分批，单条 MQTT JSON 不超限；所有归一化消息携带 `file_key`。

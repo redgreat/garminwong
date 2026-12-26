@@ -1,0 +1,201 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub mqtt: MqttConfig,
+    pub source: SourceConfig,
+    pub sync: SyncConfig,
+    pub gui: GuiConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MqttConfig {
+    pub broker: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub client_id: String,
+    pub topic_prefix: String,
+    pub keepalive_secs: u16,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            broker: String::new(),
+            port: 1883,
+            user: String::new(),
+            password: String::new(),
+            client_id: "garminwong".to_string(),
+            topic_prefix: "garmin".to_string(),
+            keepalive_secs: 60,
+        }
+    }
+}
+
+impl MqttConfig {
+    pub fn ready(&self) -> bool {
+        !self.broker.trim().is_empty()
+    }
+
+    pub fn port_or_default(&self) -> u16 {
+        if self.port == 0 {
+            1883
+        } else {
+            self.port
+        }
+    }
+
+    pub fn client_id_or_default(&self) -> String {
+        if self.client_id.trim().is_empty() {
+            "garminwong".to_string()
+        } else {
+            self.client_id.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceConfig {
+    pub usb: bool,
+    pub express_cache: bool,
+    pub express_cache_dir: String,
+    /// 是否启用 BLE 直连（ML/MLR + GFDI）
+    pub ble: bool,
+    /// 设备名筛选（子串匹配，留空则自动挑选第一台佳明手表）
+    pub ble_name: String,
+    /// 设备标识筛选（btleplug 的 Peripheral id，留空不筛选）
+    pub ble_mac: String,
+    /// 同步完成后是否给已下载文件打 ARCHIVE 标志
+    pub ble_archive: bool,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            usb: true,
+            express_cache: true,
+            express_cache_dir: String::new(),
+            ble: false,
+            ble_name: String::new(),
+            ble_mac: String::new(),
+            ble_archive: true,
+        }
+    }
+}
+
+/// 发布模式：`raw` 仅发 fit.* 原始字节；`normalized` 仅发归一化 JSON；`both` 两者都发。
+pub const PUBLISH_RAW: &str = "raw";
+pub const PUBLISH_NORMALIZED: &str = "normalized";
+pub const PUBLISH_BOTH: &str = "both";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub chunk_bytes: usize,
+    pub max_packet_bytes: usize,
+    pub state_dir: String,
+    pub publish_mode: String,
+    /// 仅同步指定 FIT 类型（如 FIT_TYPE_4）；为空则使用默认集合
+    pub fit_types: Vec<String>,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: 5120,
+            max_packet_bytes: 10240,
+            state_dir: String::new(),
+            publish_mode: PUBLISH_BOTH.to_string(),
+            fit_types: Vec::new(),
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn publish_mode(&self) -> &str {
+        match self.publish_mode.to_ascii_lowercase().as_str() {
+            PUBLISH_RAW => PUBLISH_RAW,
+            PUBLISH_NORMALIZED => PUBLISH_NORMALIZED,
+            _ => PUBLISH_BOTH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    pub width: f32,
+    pub height: f32,
+    pub close_to_tray: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            width: 940.0,
+            height: 660.0,
+            close_to_tray: true,
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn chunk_bytes_or_default(&self) -> usize {
+        self.chunk_bytes.clamp(512, 6000)
+    }
+
+    pub fn max_packet_bytes_or_default(&self) -> usize {
+        if self.max_packet_bytes < 2048 {
+            10240
+        } else {
+            self.max_packet_bytes
+        }
+    }
+
+    pub fn state_dir_path(&self) -> PathBuf {
+        if !self.state_dir.trim().is_empty() {
+            return PathBuf::from(&self.state_dir);
+        }
+        project_dir().join("state")
+    }
+}
+
+/// 配置/状态默认目录：
+/// - macOS: ~/Library/Application Support/GarminWong
+/// - Windows: %APPDATA%/GarminWong
+/// - Linux: ~/.config/GarminWong
+pub fn project_dir() -> PathBuf {
+    if let Some(dirs) = directories::ProjectDirs::from("", "", "GarminWong") {
+        return dirs.config_dir().to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
+pub fn default_config_path() -> PathBuf {
+    project_dir().join("config.json")
+}
+
+impl Config {
+    /// 读取配置；文件不存在时返回默认配置（首次运行不需要手工建文件）。
+    pub fn load(path: &PathBuf) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取配置失败 {}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("解析配置失败 {}: {e}", path.display()))
+    }
+
+    pub fn save_example(&self, path: &PathBuf) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| format!("写入配置失败: {e}"))
+    }
+}

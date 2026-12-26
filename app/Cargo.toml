@@ -1,0 +1,38 @@
+[package]
+name = "garminwong-app"
+version = "0.1.0"
+edition = "2021"
+description = "Garmin device data sync desktop client: extract FIT files and publish to MQTT"
+
+[[bin]]
+name = "garminwong"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+btleplug = "0.11"
+futures-util = "0.3"
+rumqttc = { version = "0.24", default-features = false }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["clock"] }
+directories = "5"
+thiserror = "1"
+log = "0.4"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.19"
+notify-rust = "4.18"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "s"
