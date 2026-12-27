@@ -140,6 +140,11 @@ struct App {
     scanning: bool,
     devices: Vec<ScannedDevice>,
     selected: Option<String>,
+    /// 扫描结果列表是否展开。
+    ///
+    /// 默认收起：racewong 的同步页是「圆钮下面立刻看到结论」，
+    /// 设备列表常驻会把运行结果顶到屏幕外，所以平时只留一行。
+    scan_expanded: bool,
     progress: Progress,
     cancel_flag: Arc<AtomicBool>,
     /// 本次同步实际连上的蓝牙名（自动选设备时用它写连接记录）
@@ -149,6 +154,12 @@ struct App {
     result_summary: String,
     result_level: LogLevel,
     last_duration: Duration,
+    /// 各阶段耗时（阶段文字, 用时）。跑完一次同步后展示在结果卡里，
+    /// 跟 racewong 的「各阶段耗时」一行一样，能一眼看出卡在哪一步。
+    stage_times: Vec<(&'static str, Duration)>,
+    /// 上一个阶段 + 它开始的时刻，用来在阶段切换时结算耗时
+    stage_mark: Option<(Phase, Instant)>,
+    last_phase: Phase,
 
     history: History,
     spool_pending: usize,
@@ -270,6 +281,7 @@ impl App {
             scanning: false,
             devices: Vec::new(),
             selected: None,
+            scan_expanded: false,
             progress: Progress::default(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             connected_name: None,
@@ -277,6 +289,9 @@ impl App {
             result_summary: String::new(),
             result_level: LogLevel::Info,
             last_duration: Duration::ZERO,
+            stage_times: Vec::new(),
+            stage_mark: None,
+            last_phase: Phase::Idle,
             history,
             spool_pending,
             show_logs: false,
@@ -378,6 +393,35 @@ impl App {
         if elapsed > Duration::from_secs(960) {
             self.abort_sync("同步超时（16 分钟）：设备一直没有响应，已强制停止".to_string());
         }
+    }
+
+    /// 结算各阶段耗时：阶段一变就把上一段的时间记下来。
+    ///
+    /// 放在 update 里统一做，省得每个 `self.phase = ...` 的赋值点都记得手动打点。
+    /// 太短的阶段（几十毫秒那种）直接丢掉，否则「各阶段耗时」里会塞一堆 0.0 秒。
+    fn tick_stage_times(&mut self) {
+        if self.phase == self.last_phase {
+            return;
+        }
+        let prev = self.last_phase;
+        self.last_phase = self.phase;
+        if let Some((marked, at)) = self.stage_mark.take() {
+            let spent = at.elapsed();
+            if marked != Phase::Idle && spent >= Duration::from_millis(50) {
+                self.stage_times.push((marked.text(), spent));
+            }
+        }
+        // 只有真正在跑才重新打点；停下来就不记了，免得「同步完成」也占一行
+        if self.running {
+            self.stage_mark = Some((self.phase, Instant::now()));
+        }
+    }
+
+    /// 开跑前清空上一轮的阶段耗时。
+    fn reset_stage_times(&mut self) {
+        self.stage_times.clear();
+        self.stage_mark = Some((self.phase, Instant::now()));
+        self.last_phase = self.phase;
     }
 
     /// 强制结束一次卡住的同步：复位界面状态 + 落一条错误记录。
@@ -797,6 +841,8 @@ impl App {
         }
         self.scanning = true;
         self.phase = Phase::Scanning;
+        // 扫的时候把列表摊开，用户才知道在扫什么
+        self.scan_expanded = true;
         self.status_text = "正在扫描附近的蓝牙设备…".to_string();
         let secs = self.cfg.source.ble_scan_secs.clamp(3, 60);
         self.log(LogLevel::Info, format!("开始扫描蓝牙设备（约 {secs} 秒）"));
@@ -856,6 +902,9 @@ impl App {
         self.running = true;
         self.sync_started = Some(Instant::now());
         self.phase = Phase::Connecting;
+        // 一开始跑就收起设备列表：这时候该看的是进度和结论
+        self.scan_expanded = false;
+        self.reset_stage_times();
         self.progress.reset();
         self.report = None;
         self.result_summary.clear();
@@ -1018,6 +1067,7 @@ impl eframe::App for App {
         self.handle_close(ctx);
         self.drain_events();
         self.watchdog();
+        self.tick_stage_times();
         self.tick_schedule();
         self.debug_screenshot(ctx);
         if self.running {
@@ -1087,6 +1137,23 @@ impl eframe::App for App {
                         .max_rect(full)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
+                        // right_to_left：先 add 的排最右。
+                        // racewong 的状态栏是「待重传 … 日志」，日志钉在最右下角，
+                        // 所以它必须第一个画；设置 / 关于往后放，别把日志顶到中间去。
+                        if self.tab == Tab::Sync {
+                            if style::tab_button_sized(
+                                ui,
+                                &p,
+                                self.show_logs,
+                                t!("日志", "Logs"),
+                                egui::vec2(48.0, 20.0),
+                            )
+                            .clicked()
+                            {
+                                self.show_logs = !self.show_logs;
+                            }
+                            ui.add_space(10.0);
+                        }
                         // 待重传：有待发时是可点的
                         let pending_text = if self.spool_pending > 0 {
                             format!("待重传 {}", self.spool_pending)
@@ -1133,20 +1200,6 @@ impl eframe::App for App {
                         .clicked()
                         {
                             self.about_open = true;
-                        }
-                        ui.add_space(8.0);
-                        if self.tab == Tab::Sync {
-                            if style::tab_button_sized(
-                                ui,
-                                &p,
-                                self.show_logs,
-                                t!("日志", "Logs"),
-                                egui::vec2(48.0, 20.0),
-                            )
-                            .clicked()
-                            {
-                                self.show_logs = !self.show_logs;
-                            }
                         }
                     },
                 );
@@ -1206,9 +1259,17 @@ impl App {
     // ------------------------------------------------------------------
 
     fn sync_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // racewong 的顺序：圆钮卡 → 运行结果 → 其余。
+        // 设备列表默认不占位（已选中且收起时整块不画），
+        // 运行结果才能真正紧跟在圆钮下面。
         self.device_card(ui, p);
-        // 运行结果紧跟主卡：racewong 就是这个顺序，圆钮下面立刻能看到结论。
-        // 发布通道卡已删（设置页有同样的信息和「测试连接」），日志在底部抽屉。
+        // 用「实际有没有选中的设备」判断，不是 selected 字段本身 ——
+        // selected 会从连接记录恢复成旧 id，而扫描列表是空的，
+        // 那时必须把扫描卡露出来，否则用户以为已经选好了。
+        if self.scan_expanded || self.selected_device().is_none() {
+            ui.add_space(10.0);
+            self.scan_card(ui, p);
+        }
         if self.report.is_some() || self.running || !self.result_summary.is_empty() {
             ui.add_space(10.0);
             self.result_card(ui, p);
@@ -1270,17 +1331,10 @@ impl App {
 
         style::card(p).show(ui, |ui| {
             style::fill_card_width(ui);
-            style::card_title_with_help(
-                ui,
-                p,
-                t!("设备同步", "Device sync"),
-                "sync_help",
-                t!(
-                    "点下面的圆钮开始：连上选中的手表 → 读目录 → 逐个下载 FIT → 发布到 MQTT。",
-                    "Press the circle: connect the selected watch, read the directory, download each FIT file and publish it to MQTT."
-                ),
-            );
-            ui.add_space(6.0);
+            // 跟 racewong 一样，主卡不放标题：圆钮自己就是这一屏的主角，
+            // 上面再顶一行「设备同步」只会把结果卡往下推。
+            // 说明文字挂到圆钮的 hover 里（下面 on_hover_text 已经写了）。
+            ui.add_space(2.0);
             ui.vertical_centered(|ui| {
                 let label = if self.running {
                     t!("取消同步", "Cancel").to_string()
@@ -1373,25 +1427,71 @@ impl App {
                     self.start_replay();
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+        });
+    }
 
-            // 扫描结果：一行一台设备，点一下选中
+    /// 扫描结果卡。默认收起成一行（只报数量 + 当前目标），
+    /// 点「扫描设备」或「展开」才把列表摊开 —— 这样运行结果能紧跟圆钮，
+    /// 不会被一屏设备名顶到看不见。
+    fn scan_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        style::card(p).show(ui, |ui| {
+            style::fill_card_width(ui);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(t!("扫描结果", "Scan results"))
-                        .strong()
-                        .size(13.5)
-                        .color(p.text),
-                );
+                style::card_title(ui, p, t!("扫描结果", "Scan results"));
                 ui.colored_label(
                     p.muted,
-                    format!(
-                        "{}  {}",
-                        t!("共", "total"),
-                        format!("{} 台", self.devices.len())
-                    ),
+                    format!("{}  {} 台", t!("共", "total"), self.devices.len()),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.scan_expanded {
+                        t!("收起", "Collapse")
+                    } else {
+                        t!("展开", "Expand")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(label).size(12.0).color(p.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(t!(
+                            "展开 / 收起设备列表",
+                            "expand or collapse the device list"
+                        ))
+                        .clicked()
+                    {
+                        self.scan_expanded = !self.scan_expanded;
+                    }
+                });
             });
+
+            // 收起态：只说一句「还没选设备」，不再摊开列表。
+            // （已选中且收起时整张卡根本不画，见 sync_tab。）
+            if !self.scan_expanded {
+                ui.add_space(3.0);
+                if non_garmin_selected(self.selected.as_deref(), &self.devices) {
+                    ui.colored_label(
+                        p.warn,
+                        t!(
+                            "这台不是佳明设备，读不到 FIT 文件",
+                            "this is not a Garmin device; no FIT files can be read"
+                        ),
+                    );
+                } else {
+                    style::hint(
+                        ui,
+                        p,
+                        t!(
+                            "还没选设备：点上面的「扫描设备」，在列表里选一台佳明手表",
+                            "No device selected yet: press Scan and pick a Garmin watch"
+                        ),
+                    );
+                }
+                return;
+            }
+
             ui.add_space(6.0);
             if self.devices.is_empty() {
                 style::hint(
@@ -1421,6 +1521,8 @@ impl App {
                             self.selected = Some(id.clone());
                             self.history.select(&id, &name);
                             self.log(LogLevel::Info, format!("已选中设备 {name}"));
+                            // 选完就收起来：下一步该看的是结果，不是设备列表
+                            self.scan_expanded = false;
                         }
                     });
                 // 一台佳明都没认出来时，给出可操作的排查步骤
@@ -1568,6 +1670,27 @@ impl App {
                     style::status_pill(ui, p, color, &text, ui.available_width() * 0.24);
                 }
             });
+
+            // ③-b 各阶段耗时：跟 racewong 一样，一眼看出卡在哪一步
+            let times = self.stage_times.clone();
+            if !times.is_empty() {
+                ui.add_space(8.0);
+                ui.colored_label(p.muted, t!("各阶段耗时", "Stage timings"));
+                ui.add_space(3.0);
+                let row_w = ui.available_width();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (name, spent) in &times {
+                        style::status_pill(
+                            ui,
+                            p,
+                            p.muted,
+                            &format!("{name} {}", fmt_duration(*spent)),
+                            row_w * 0.22,
+                        );
+                    }
+                });
+            }
 
             // ④ 通道状态：一行说清楚发到哪、什么模式。
             //    （原来同步页单独有一张「发布通道」卡，设置页已经有同样的信息，
@@ -2527,5 +2650,15 @@ mod tests {
         assert!(!non_garmin_selected(Some("gone"), &devices));
         // 扫描结果为空时更不能拦。
         assert!(!non_garmin_selected(Some("a"), &[]));
+    }
+}
+
+/// 阶段耗时的人类可读格式：不到一分钟用秒，超过就分:秒。
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}m{:02}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
     }
 }

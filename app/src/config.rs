@@ -177,8 +177,10 @@ pub struct GuiConfig {
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
-            width: 960.0,
-            height: 680.0,
+            // 跟 racewong 的默认窗口对齐（980×784）：
+            // 主卡（圆钮）+ 运行结果要能一屏放得下，不然结果总被顶到屏幕外。
+            width: 980.0,
+            height: 784.0,
             close_to_tray: true,
             theme: Theme::Dark,
         }
