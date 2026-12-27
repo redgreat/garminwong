@@ -177,6 +177,12 @@ build_app() {
     if [ -x "$tools/cargo" ]; then export PATH="$tools:$PATH"; fi
   fi
   have cargo || die '找不到 cargo，请先安装 Rust 工具链；或者用 --no-build 让 GitHub Actions 构建（推荐）'
+  # 改了 Cargo.toml 的版本号却没提交 Cargo.lock 时，--locked 会直接失败。
+  # 这里先跑一次 cargo metadata 把 lock 同步好（不会动依赖版本，只补自身版本号）。
+  (
+    cd "$APP_DIR"
+    cargo metadata --format-version 1 >/dev/null 2>&1 || true
+  )
   (
     cd "$APP_DIR"
     cargo build --release --locked --target "$target"
