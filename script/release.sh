@@ -402,18 +402,26 @@ have git || die '找不到 git'
 
 if [ "$NOTES_ONLY" = "1" ]; then
   to_ref="HEAD"
+  from=""
+  tags=()
+  while IFS= read -r line; do [ -n "$line" ] && tags+=("$line"); done < <(git tag --list 'v*.*.*' --sort=-version:refname)
   if [ -n "$VERSION" ]; then
     v="$VERSION"; [[ "$v" == v* ]] || v="v$v"
     to_ref="$v"
-  fi
-  tags=()
-  while IFS= read -r line; do [ -n "$line" ] && tags+=("$line"); done < <(git tag --list 'v*.*.*' --sort=-version:refname)
-  cur="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
-  from=""
-  if [ -n "$cur" ]; then
-    [ ${#tags[@]} -gt 1 ] && from="${tags[1]}"
-  elif [ ${#tags[@]} -gt 0 ]; then
-    from="${tags[0]}"
+    # 指定版本时，起点取该 tag 的「上一个」tag（列表按版本倒序，索引 +1 更旧）
+    for i in "${!tags[@]}"; do
+      if [ "${tags[$i]}" = "$v" ]; then
+        if [ $((i + 1)) -lt ${#tags[@]} ]; then from="${tags[$((i + 1))]}"; fi
+        break
+      fi
+    done
+  else
+    cur="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+    if [ -n "$cur" ]; then
+      [ ${#tags[@]} -gt 1 ] && from="${tags[1]}"
+    elif [ ${#tags[@]} -gt 0 ]; then
+      from="${tags[0]}"
+    fi
   fi
   release_notes "$from" "$to_ref"
   exit 0
