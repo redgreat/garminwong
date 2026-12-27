@@ -1009,14 +1009,14 @@ pub fn round_action_button(
     let r_ring1 = r_circle + gap + ring_w * 0.5; // 内环：下载进度 / 单环进度
     let r_ring2 = r_ring1 + ring_w + gap * 0.85; // 外环：上传进度
 
-    // 圆按钮本体：可取消时是危险色，清理中（不可中断）用信息色，空闲时是强调色
-    let bg = if !enabled {
-        p.info
-    } else if running {
-        p.danger
-    } else {
-        p.accent
-    };
+    // 圆按钮本体：始终用主色（蓝）。
+    //
+    // 以前「运行中」直接换危险色（红），用户连着两轮反馈「圈怎么变红了」——
+    // 红色让人以为出错了，可那时一切正常。红色只留给「真的要打断」的瞬间：
+    // 悬停时给一圈红色光晕（见下面 glow）。
+    let bg = if !enabled { p.info } else { p.accent };
+    // 悬停光晕：运行中是危险色（点下去会打断），其余时候跟底色同色系
+    let glow = if enabled && running { p.danger } else { bg };
 
     // 画一段进度弧（从顶部开始，顺时针）
     let arc = |radius: f32, frac: f32, color: Color32| {
@@ -1089,7 +1089,7 @@ pub fn round_action_button(
 
     // 悬停光晕：贴在大圆边上一圈的淡色，不再占用环的位置
     if enabled && resp.hovered() {
-        ui.painter().circle_filled(c, r_circle + 2.4, tint(bg, 110));
+        ui.painter().circle_filled(c, r_circle + 2.4, tint(glow, 110));
     }
     ui.painter().circle_filled(c, r_circle, bg);
 

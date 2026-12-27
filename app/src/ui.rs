@@ -2685,43 +2685,60 @@ fn append_log_file(at: &chrono::DateTime<chrono::Local>, level: LogLevel, msg: &
     }
 }
 
-/// 一条连接记录。
+/// 一条连接记录（两行：设备信息 / 结果说明）。
 ///
-/// 左右两段各自限宽、超长补省略号：横向布局不换行，任何一段文字没被限住都会
-/// 把整行顶出卡片右内边距——之前记录行一路贴到窗口右边、末尾被硬切（用户原话
-/// 「右侧没收边」）就是这儿。名字吃掉多余宽度，右侧计数固定贴右对齐。
+/// 单行横排是治不好的：设备名 + 错误原因挤在一行，不管怎么限宽都会撞在一起
+/// （用户截图里两段文字叠着，原话「文字重叠，不行咱就换行啊」）。
+/// 所以直接换行：第一行状态图标 + 时间 + 设备名，第二行缩进到图标右边，
+/// 按剩余宽度自动折行显示结果或失败原因——想多长都行，不用再截断。
 fn history_row(ui: &mut egui::Ui, p: &Palette, r: &ConnectionRecord) {
     let mono = egui::FontId::monospace(11.5);
     let body = egui::FontId::proportional(12.0);
+    let small = egui::FontId::proportional(11.5);
     let time = r.time_label();
-    let counts = format!("{} 个文件 / {} 条消息", r.files, r.messages);
+    let color = if r.ok { p.success } else { p.error };
 
-    // 图标 + 时间 + 右侧计数各自实测宽度，剩下的才归设备名；
-    // 名字再短也不能被压没，所以给个下限。
+    // 第一行只放三样短东西，名字顶多补个省略号，不可能再跟别人打架
     let time_w = style::text_width(ui, &time, mono.size) + 10.0;
-    let counts_w = style::text_width(ui, &counts, body.size) + 10.0;
-    let name_max = (ui.available_width() - 18.0 - time_w - counts_w - 88.0).max(70.0);
+    let name_max = (ui.available_width() - 20.0 - time_w).max(60.0);
 
-    ui.horizontal(|ui| {
-        let color = if r.ok { p.success } else { p.error };
-        style::status_icon(ui, color, r.ok);
-        ui.label(egui::RichText::new(&time).font(mono).color(p.muted));
-        ui.label(
-            egui::RichText::new(ellipsize(ui, &r.name, name_max, &body))
-                .strong()
-                .color(p.text),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(&counts).color(p.muted));
-            if !r.detail.is_empty() {
-                // 原因放计数左边，同样按剩余宽度截断，悬停看全文
-                let remain = (ui.available_width() - 8.0).max(30.0);
-                ui.label(
-                    egui::RichText::new(ellipsize(ui, &r.detail, remain, &body)).color(p.error),
-                )
-                .on_hover_text(&r.detail);
-            }
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            style::status_icon(ui, color, r.ok);
+            ui.label(egui::RichText::new(&time).font(mono).color(p.muted));
+            ui.label(
+                egui::RichText::new(ellipsize(ui, &r.name, name_max, &body))
+                    .strong()
+                    .color(p.text),
+            );
         });
+        // 第二行：缩进对齐到设备名，按宽度自动换行
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let w = (ui.available_width() - 4.0).max(80.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    let (text, tone) = if r.ok {
+                        (
+                            format!(
+                                "{}：{} 个文件 / {} 条消息",
+                                t!("同步成功", "Synced"),
+                                r.files,
+                                r.messages
+                            ),
+                            p.muted,
+                        )
+                    } else {
+                        (format!("{}：{}", t!("失败", "Failed"), r.detail), p.error)
+                    };
+                    ui.label(egui::RichText::new(text).font(small).color(tone));
+                },
+            );
+        });
+        ui.add_space(5.0);
     });
 }
 
