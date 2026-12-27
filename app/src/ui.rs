@@ -195,6 +195,32 @@ struct App {
     /// 调试用：设置 `GARMINWONG_SHOT=<path>` 时，第 10 帧截一张图写到 `<path>.rgba` 后退出。
     shot_path: Option<String>,
     frames: u32,
+    /// 排查用：`GARMINWONG_AUTOSCAN=1` 时启动后自动扫一次，结果写进 app.log 后退出。
+    ///
+    /// 用来在「没法点按钮」的环境里确认设备识别逻辑 —— 比如远程机器、
+    /// 没有辅助功能权限（CGEvent 点击无效）的时候。
+    autoscan: bool,
+    /// 扫描结束后关闭窗口（只在 `autoscan` 模式下用）
+    quit_after_scan: bool,
+}
+
+/// 这次启动要不要自动扫一遍（排查模式）。
+///
+/// 三种打开方式，任一命中即可 —— macOS 上把环境变量/参数送进 GUI 进程很麻烦
+/// （`launchctl setenv` 在沙箱里被拒、`open --env` 实测不生效），最稳的是在配置目录
+/// 里放一个 `autoscan` 标记文件：
+///
+/// ```text
+/// touch ~/Library/Application\ Support/GarminWong/autoscan
+/// open -a GarminWong
+/// ```
+///
+/// 扫完写进 app.log 就自动退出。标记文件不会自己消失 —— 用完记得删掉，
+/// 否则以后每次启动都会变成「扫一次就退出」。
+fn autoscan_requested() -> bool {
+    std::env::var("GARMINWONG_AUTOSCAN").ok().as_deref() == Some("1")
+        || std::env::args().any(|a| a == "--autoscan")
+        || crate::config::project_dir().join("autoscan").exists()
 }
 
 pub fn run(cfg: Config, config_path: PathBuf) -> Result<(), String> {
@@ -315,6 +341,10 @@ impl App {
             visible: true,
             shot_path: std::env::var("GARMINWONG_SHOT").ok(),
             frames: 0,
+            // 环境变量和命令行参数都认：`open -a GarminWong.app --args --autoscan`
+            // 是唯一能把参数送进 GUI 进程的方式（launchctl setenv 在沙箱里用不了）。
+            autoscan: autoscan_requested(),
+            quit_after_scan: false,
         };
         // 调试用：GARMINWONG_TAB=settings / GARMINWONG_ABOUT=1（只在 debug 构建生效）
         if !cfg!(debug_assertions) {
@@ -504,6 +534,9 @@ impl App {
                             self.log(LogLevel::Error, format!("扫描失败: {e}"));
                             self.status_text = format!("扫描失败: {e}");
                         }
+                    }
+                    if self.autoscan {
+                        self.quit_after_scan = true;
                     }
                 }
                 UiEvent::Progress(ev) => self.on_ble_event(ev),
@@ -1092,6 +1125,11 @@ impl eframe::App for App {
         self.tick_stage_times();
         self.tick_schedule();
         self.debug_screenshot(ctx);
+        // 排查模式：扫完就退出，好让 app.log 里留下完整的设备名单
+        if self.quit_after_scan {
+            self.quit_after_scan = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
@@ -1105,6 +1143,12 @@ impl eframe::App for App {
         // 首帧：按设置决定是否启动后立刻同步一次
         if self.first_frame {
             self.first_frame = false;
+            if self.autoscan {
+                // 排查模式：启动后自动扫一次就退出。给「没法点按钮」的环境用
+                // （远程机器、没有辅助功能权限），结果全在 app.log 里。
+                self.log(LogLevel::Info, "排查模式（GARMINWONG_AUTOSCAN）：启动后自动扫描一次");
+                self.start_scan();
+            }
             if self.cfg.behavior.sync_on_start && self.cfg.mqtt.ready() {
                 self.log(LogLevel::Info, "按设置启动后自动同步一次");
                 self.auto_sync();

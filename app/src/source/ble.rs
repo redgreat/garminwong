@@ -73,8 +73,29 @@ pub fn looks_like_garmin(name: &str) -> bool {
     HINTS.iter().any(|h| lower.contains(h))
 }
 
-/// 佳明在蓝牙 SIG 注册的 company id（manufacturer data 的第一个字段）。
-pub const GARMIN_COMPANY_ID: u16 = 0x000d;
+/// 佳明在蓝牙 SIG 注册的 company id（manufacturer data 的前两个字节，小端）。
+///
+/// **是 `0x0087`（十进制 135），不是 `0x000d`。**
+/// `0x000d` 是 Texas Instruments，抄错过一次，导致厂商 ID 这一条判定永远命中不了 ——
+/// 表现为「明明扫到了佳明设备，却全被标成『非佳明 · 读不到』」。
+pub const GARMIN_COMPANY_ID: u16 = 0x0087;
+
+/// manufacturer data 里的 company id → 厂商名（只列扫描时常见的几家）。
+///
+/// 纯粹是为了让扫描结果能直接看懂「这是谁家的设备」，不是判定逻辑的一部分。
+pub fn company_name(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0x000d => "Texas Instruments",
+        0x004c => "Apple",
+        0x0059 => "Nordic Semiconductor",
+        0x0087 => "Garmin",
+        0x00e0 => "Google",
+        0x0157 => "Huami（小米/华米）",
+        0x02e5 => "Huami（小米/华米）",
+        0x038a => "Xiaomi",
+        _ => return None,
+    })
+}
 
 /// 广播里的服务 UUID 是否落在佳明私有段 `6A4E{xxxx}-667B-11E3-949A-0800200C9A66`。
 fn uuid_is_garmin(uuid: &uuid::Uuid) -> bool {
@@ -117,7 +138,8 @@ impl AdvSignals {
             parts.push(format!("服务 {} 个", self.services.len()));
         }
         if let Some((id, data)) = self.manufacturer.iter().next() {
-            parts.push(format!("厂商数据 0x{id:04x}（{} 字节）", data.len()));
+            let who = company_name(*id).map(|n| format!(" {n}")).unwrap_or_default();
+            parts.push(format!("厂商 0x{id:04x}{who}（{} 字节）", data.len()));
         }
         if self.services.len() + self.manufacturer.len() > 1 {
             parts.push(format!("共 {} 项", self.services.len() + self.manufacturer.len()));
@@ -302,6 +324,12 @@ pub mod real {
         for d in src {
             match dst.iter_mut().find(|e| e.id == d.id) {
                 Some(e) => {
+                    // 后到的广播可能才带出「这台是佳明」的证据（厂商 ID 常常比名字晚到），
+                    // 这时候光改 is_garmin 不够，detail 也要跟着换成新证据，否则界面上
+                    // 会显示「佳明」徽标却还挂着旧的「厂商 0x004c」摘要。
+                    if d.is_garmin && !e.is_garmin {
+                        e.detail = d.detail.clone();
+                    }
                     e.is_garmin |= d.is_garmin;
                     if d.rssi.unwrap_or(i16::MIN) > e.rssi.unwrap_or(i16::MIN) {
                         e.rssi = d.rssi;
@@ -1747,13 +1775,58 @@ mod tests {
         let services = vec![garmin_uuid(0x2810)];
         assert!(is_garmin_adv("", &services, &std::collections::HashMap::new()));
 
-        // 只有 manufacturer data（company id 0x000D）也算
+        // 只有 manufacturer data（company id 0x0087）也算
         let mut mfr = std::collections::HashMap::new();
         mfr.insert(GARMIN_COMPANY_ID, vec![0x01, 0x02, 0x03]);
         assert!(is_garmin_adv("", &[], &mfr));
 
         // 三者都没有 → 不是佳明
         assert!(!is_garmin_adv("", &[], &std::collections::HashMap::new()));
+    }
+
+    /// 把「佳明的 company id 到底是几」钉死在测试里。
+    ///
+    /// 之前把 `0x000d`（Texas Instruments）当成了佳明，扫描结果里那两台
+    /// 「（未广播名称）厂商数据 0x0087（2 字节）」的佳明设备被全程标成
+    /// 「非佳明 · 读不到」，而且现有测试用的是常量本身，怎么跑都是绿的。
+    /// 所以这里必须写死字面值。
+    #[test]
+    fn garmin_company_id_is_0x0087_not_texas_instruments() {
+        assert_eq!(GARMIN_COMPANY_ID, 0x0087, "佳明的 SIG company id 是 0x0087");
+        assert_eq!(company_name(0x0087), Some("Garmin"));
+        assert_eq!(company_name(0x000d), Some("Texas Instruments"));
+
+        // 真机广播快照（2 字节，只有 company id，没有额外 payload）
+        let mut garmin_adv = std::collections::HashMap::new();
+        garmin_adv.insert(0x0087u16, vec![0x87, 0x00]);
+        assert!(is_garmin_adv("", &[], &garmin_adv), "0x0087 必须判成佳明");
+
+        // 反例：德州仪器的厂商数据不能被当成佳明
+        let mut ti_adv = std::collections::HashMap::new();
+        ti_adv.insert(0x000du16, vec![0x0d, 0x00]);
+        assert!(!is_garmin_adv("", &[], &ti_adv), "0x000d 是德州仪器，不是佳明");
+
+        // 苹果（iPhone / 手表外设常用）也不能误判
+        let mut apple_adv = std::collections::HashMap::new();
+        apple_adv.insert(0x004cu16, vec![0x4c, 0x00, 0x02]);
+        assert!(!is_garmin_adv("", &[], &apple_adv), "0x004c 是 Apple，不是佳明");
+    }
+
+    /// 扫描结果里要能直接看出厂商名，不然用户只能对着 0x0087 猜。
+    #[test]
+    fn detail_shows_company_name() {
+        let mut sig = AdvSignals {
+            rssi: Some(-51),
+            ..AdvSignals::default()
+        };
+        sig.manufacturer.insert(0x0087, vec![0x87, 0x00]);
+        assert!(sig.detail().contains("Garmin"), "{}", sig.detail());
+        assert!(sig.is_garmin());
+
+        let mut ti = AdvSignals::default();
+        ti.manufacturer.insert(0x000d, vec![0x0d, 0x00]);
+        assert!(ti.detail().contains("Texas Instruments"), "{}", ti.detail());
+        assert!(!ti.is_garmin());
     }
 
     #[tokio::test]
