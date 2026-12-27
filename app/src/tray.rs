@@ -85,7 +85,7 @@ impl Tray {
         let icon = build_icon()?;
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("GarminWong 设备同步")
+            .with_tooltip("GarminWong")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("创建托盘图标失败: {e}"))?;

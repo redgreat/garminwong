@@ -27,5 +27,13 @@
     "height": 680.0,
     "close_to_tray": true,
     "theme": "dark"
+  },
+  "behavior": {
+    "autostart": false,
+    "schedule_enabled": false,
+    "schedule_mins": 30,
+    "sync_on_start": false,
+    "auto_check_update": true,
+    "log_lines": 400
   }
 }

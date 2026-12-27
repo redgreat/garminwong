@@ -13,6 +13,7 @@ pub struct Config {
     pub source: SourceConfig,
     pub sync: SyncConfig,
     pub gui: GuiConfig,
+    pub behavior: BehaviorConfig,
 }
 
 /// 界面主题。写入配置文件时是小写字符串（`dark` / `light`）。
@@ -181,6 +182,47 @@ impl Default for GuiConfig {
             close_to_tray: true,
             theme: Theme::Dark,
         }
+    }
+}
+
+/// 启动与计划：开机自启、定时同步、启动后自动同步、自动检查更新、日志上限。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviorConfig {
+    /// 开机启动（保存时真正写入系统的自启项）
+    pub autostart: bool,
+    /// 定时同步开关
+    pub schedule_enabled: bool,
+    /// 定时同步间隔（分钟）
+    pub schedule_mins: u32,
+    /// 启动后立刻同步一次
+    pub sync_on_start: bool,
+    /// 启动时静默检查一次更新
+    pub auto_check_update: bool,
+    /// 日志抽屉最多保留多少行
+    pub log_lines: usize,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            schedule_enabled: false,
+            schedule_mins: 30,
+            sync_on_start: false,
+            auto_check_update: true,
+            log_lines: 400,
+        }
+    }
+}
+
+impl BehaviorConfig {
+    pub fn schedule_mins(&self) -> u32 {
+        self.schedule_mins.clamp(5, 24 * 60)
+    }
+
+    pub fn log_lines(&self) -> usize {
+        self.log_lines.clamp(50, 5000)
     }
 }
 

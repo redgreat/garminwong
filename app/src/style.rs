@@ -11,7 +11,6 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
 use crate::config::Theme;
 use crate::log::LogLevel;
-use crate::t;
 
 /// 一套完整配色。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -804,87 +803,6 @@ pub fn level_badge(ui: &mut egui::Ui, p: &Palette, tag: &str, color: Color32) {
     ui.painter().galley(pos, galley, color);
 }
 
-/// 齿轮图标按钮（设置入口，无文字）。
-pub fn gear_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_at_least(egui::vec2(32.0, 32.0), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.hover);
-    }
-    let c = rect.center();
-    let color = if resp.hovered() { p.text } else { p.muted };
-    // 8 个齿 + 外圈 + 中心轴
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::PI / 4.0;
-        let tooth = egui::pos2(c.x + a.cos() * 7.4, c.y + a.sin() * 7.4);
-        ui.painter().circle_filled(tooth, 1.9, color);
-    }
-    ui.painter()
-        .circle_stroke(c, 6.2, Stroke::new(2.2_f32, color));
-    ui.painter().circle_filled(c, 2.0, color);
-    resp
-}
-
-/// 云图标按钮（RaceBox 云页面入口，无文字）。
-/// 信息图标按钮（关于入口，无文字）。
-pub fn info_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_at_least(egui::vec2(32.0, 32.0), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.hover);
-    }
-    let c = rect.center();
-    let color = if resp.hovered() { p.text } else { p.muted };
-    ui.painter()
-        .circle_stroke(c, 9.0, Stroke::new(1.6_f32, color));
-    // 上面的点
-    ui.painter()
-        .circle_filled(egui::pos2(c.x, c.y - 4.6), 1.3, color);
-    // 下面的竖线
-    ui.painter().line_segment(
-        [egui::pos2(c.x, c.y - 1.6), egui::pos2(c.x, c.y + 4.6)],
-        Stroke::new(1.8_f32, color),
-    );
-    resp
-}
-
-/// 返回按钮：左箭头 + “返回”文字（设置页左上角，替代右上角关闭）。
-pub fn back_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let font = egui::FontId::proportional(13.5);
-    let galley = ui.fonts(|f| f.layout_no_wrap(t!("返回", "Back").to_owned(), font.clone(), p.muted));
-    let (rect, resp) = ui.allocate_at_least(
-        egui::vec2(galley.size().x + 44.0, 30.0),
-        egui::Sense::click(),
-    );
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.hover);
-    }
-    let color = if resp.hovered() { p.text } else { p.muted };
-    // 画左箭头
-    let tip = egui::pos2(rect.min.x + 15.0, rect.center().y);
-    ui.painter().line_segment(
-        [
-            egui::pos2(tip.x + 5.0, tip.y - 5.0),
-            egui::pos2(tip.x, tip.y),
-        ],
-        Stroke::new(1.8_f32, color),
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(tip.x, tip.y),
-            egui::pos2(tip.x + 5.0, tip.y + 5.0),
-        ],
-        Stroke::new(1.8_f32, color),
-    );
-    let galley = ui.fonts(|f| f.layout_no_wrap(t!("返回", "Back").to_owned(), font, color));
-    ui.painter().galley(
-        egui::pos2(rect.min.x + 26.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        color,
-    );
-    resp
-}
 
 /// 主题预览卡：缩略窗口示意图 + 名称，选中带强调色描边。
 pub fn theme_card(ui: &mut egui::Ui, p: &Palette, selected: bool, label: &str, dark: bool) -> egui::Response {

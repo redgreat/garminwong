@@ -1,6 +1,6 @@
 [package]
 name = "garminwong-app"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Garmin device data sync desktop client: extract FIT files and publish to MQTT"
 

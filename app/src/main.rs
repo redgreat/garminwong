@@ -6,6 +6,7 @@
 // Windows 发布版不弹控制台窗口（GUI 子系统）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod config;
 mod fit;
 mod gfdi;

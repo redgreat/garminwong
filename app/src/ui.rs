@@ -4,6 +4,7 @@
 //! （状态点 + 状态文字 + 待重传 + 日志开关）、可拖高的日志抽屉、
 //! 设置页整块卡片 + 未保存确认、关于窗口带遮罩与图标。
 
+use crate::autostart;
 use crate::config::{Config, PUBLISH_BOTH, PUBLISH_NORMALIZED, PUBLISH_RAW, Theme};
 use crate::history::{ConnectionRecord, History};
 use crate::log::LogLevel;
@@ -147,6 +148,14 @@ struct App {
     auto_update_checked: bool,
 
     testing: bool,
+    /// MQTT 测试结果（连接正常 / 失败原因），显示在发布通道卡里
+    mqtt_test: Option<(String, LogLevel)>,
+    /// 下次定时同步的时刻；None 表示还没排上
+    next_sync_at: Option<Instant>,
+    /// 开机启动项是否已登记（启动时读一次，保存设置时刷新）
+    autostart_on: bool,
+    /// 首帧：用来做「启动后自动同步」
+    first_frame: bool,
     visible: bool,
     /// 调试用：设置 `GARMINWONG_SHOT=<path>` 时，第 10 帧截一张图写到 `<path>.rgba` 后退出。
     shot_path: Option<String>,
@@ -167,7 +176,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<(), String> {
         native_options.viewport = native_options.viewport.with_icon(Arc::new(icon));
     }
     eframe::run_native(
-        "GarminWong 设备同步",
+        "GarminWong",
         native_options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
@@ -257,6 +266,10 @@ impl App {
             update_url: None,
             auto_update_checked: false,
             testing: false,
+            mqtt_test: None,
+            next_sync_at: None,
+            autostart_on: autostart::is_enabled(),
+            first_frame: true,
             visible: true,
             shot_path: std::env::var("GARMINWONG_SHOT").ok(),
             frames: 0,
@@ -302,8 +315,10 @@ impl App {
             msg.into(),
         );
         self.logs.push(line);
-        if self.logs.len() > 500 {
-            self.logs.remove(0);
+        let cap = self.cfg.behavior.log_lines();
+        if self.logs.len() > cap {
+            let excess = self.logs.len() - cap;
+            self.logs.drain(0..excess);
         }
     }
 
@@ -374,12 +389,14 @@ impl App {
                     self.testing = false;
                     match res {
                         Ok(info) => {
-                            self.log(LogLevel::Success, info);
+                            self.log(LogLevel::Success, &info);
                             self.status_text = "MQTT 连接正常".to_string();
+                            self.mqtt_test = Some((info, LogLevel::Success));
                         }
                         Err(e) => {
                             self.log(LogLevel::Error, format!("MQTT 连接失败: {e}"));
                             self.status_text = "MQTT 连接失败".to_string();
+                            self.mqtt_test = Some((format!("连接失败：{e}"), LogLevel::Error));
                         }
                     }
                 }
@@ -496,6 +513,35 @@ impl App {
         }
     }
 
+    /// 定时同步：到点且空闲就自动跑一次。
+    fn tick_schedule(&mut self) {
+        if !self.cfg.behavior.schedule_enabled {
+            self.next_sync_at = None;
+            return;
+        }
+        let interval = Duration::from_secs(self.cfg.behavior.schedule_mins() as u64 * 60);
+        match self.next_sync_at {
+            None => self.next_sync_at = Some(Instant::now() + interval),
+            Some(at) if Instant::now() >= at && !self.running && !self.scanning => {
+                self.next_sync_at = Some(Instant::now() + interval);
+                if self.cfg.mqtt.ready() {
+                    let mins = self.cfg.behavior.schedule_mins();
+                    self.log(LogLevel::Info, format!("定时同步到点（每 {mins} 分钟一次）"));
+                    self.start_sync();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 下次定时同步还有多久（设置页显示用）。
+    fn schedule_countdown(&self) -> Option<Duration> {
+        if !self.cfg.behavior.schedule_enabled {
+            return None;
+        }
+        self.next_sync_at.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     fn poll_tray(&mut self, ctx: &egui::Context) {
         let mut cmds = Vec::new();
         if let Some(tray) = &self.tray {
@@ -600,11 +646,54 @@ impl App {
         }
     }
 
+    /// 把「开机启动」开关落到系统自启项（成功/失败都写日志并刷新显示状态）。
+    fn apply_autostart(&mut self) {
+        if self.cfg.behavior.autostart {
+            match autostart::enable() {
+                Ok(rep) => {
+                    self.autostart_on = true;
+                    if rep.active_now {
+                        self.log(
+                            LogLevel::Success,
+                            format!("已登记开机启动: {}", rep.path.display()),
+                        );
+                    } else {
+                        // plist 已落盘，下次登录 launchd 会自己加载
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "已写入 {}，launchctl 未能立即加载，下次登录生效",
+                                rep.path.display()
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.autostart_on = autostart::is_enabled();
+                    self.log(LogLevel::Error, format!("登记开机启动失败: {e}"));
+                }
+            }
+        } else {
+            match autostart::disable() {
+                Ok(()) => {
+                    self.autostart_on = false;
+                    self.log(LogLevel::Info, "已取消开机启动");
+                }
+                Err(e) => {
+                    self.autostart_on = autostart::is_enabled();
+                    self.log(LogLevel::Error, format!("取消开机启动失败: {e}"));
+                }
+            }
+        }
+    }
+
     fn save_config(&mut self) {
         match self.cfg.save_example(&self.config_path) {
             Ok(()) => {
                 self.snapshot = self.cfg.clone();
                 self.spool_pending = sync::spool_pending(&self.cfg);
+                // 间隔改了就让下次同步重新计时，避免沿用旧节奏
+                self.next_sync_at = None;
                 self.log(LogLevel::Success, format!("配置已保存 {}", self.config_path.display()));
             }
             Err(e) => {
@@ -713,6 +802,7 @@ impl App {
             return;
         }
         self.testing = true;
+        self.mqtt_test = None;
         self.log(LogLevel::Info, format!("测试 MQTT 连接：{}", self.cfg.mqtt.summary()));
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
@@ -808,11 +898,14 @@ impl eframe::App for App {
         // 每次启动静默查一次更新：有新版就在「关于」里提示，连不上就当没有
         if !self.auto_update_checked {
             self.auto_update_checked = true;
-            self.check_update();
+            if self.cfg.behavior.auto_check_update {
+                self.check_update();
+            }
         }
         self.poll_tray(ctx);
         self.handle_close(ctx);
         self.drain_events();
+        self.tick_schedule();
         self.debug_screenshot(ctx);
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -824,81 +917,16 @@ impl eframe::App for App {
             return;
         }
 
-        let p = self.palette();
+        // 首帧：按设置决定是否启动后立刻同步一次
+        if self.first_frame {
+            self.first_frame = false;
+            if self.cfg.behavior.sync_on_start && self.cfg.mqtt.ready() {
+                self.log(LogLevel::Info, "按设置启动后自动同步一次");
+                self.start_sync();
+            }
+        }
 
-        // ---------- 顶部标题栏 ----------
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .fill(p.header)
-                    .inner_margin(egui::Margin::symmetric(10, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if self.tab == Tab::Settings {
-                        if style::back_button(ui, &p)
-                            .on_hover_text(t!("返回同步页", "Back to sync"))
-                            .clicked()
-                        {
-                            self.request_close_settings();
-                        }
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(t!("设置", "Settings"))
-                                .strong()
-                                .size(15.0)
-                                .color(p.text),
-                        );
-                    } else {
-                        // 标题：小方块图标 + 应用名 + 一句说明
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, egui::CornerRadius::same(4), p.accent);
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(rect.center().x, rect.center().y + 3.5),
-                                egui::pos2(rect.center().x, rect.center().y - 3.5),
-                            ],
-                            egui::Stroke::new(1.6, p.accent_text),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(rect.center().x - 3.0, rect.center().y),
-                                egui::pos2(rect.center().x, rect.center().y - 3.5),
-                            ],
-                            egui::Stroke::new(1.6, p.accent_text),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(rect.center().x + 3.0, rect.center().y),
-                                egui::pos2(rect.center().x, rect.center().y - 3.5),
-                            ],
-                            egui::Stroke::new(1.6, p.accent_text),
-                        );
-                        ui.label(
-                            egui::RichText::new("GarminWong")
-                                .strong()
-                                .size(15.0)
-                                .color(p.text),
-                        );
-                        ui.colored_label(p.muted, t!("设备同步", "Device sync"));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if style::info_button(ui, &p).on_hover_text(t!("关于", "About")).clicked() {
-                            self.about_open = true;
-                        }
-                        if self.tab != Tab::Settings {
-                            if style::gear_button(ui, &p)
-                                .on_hover_text(t!("设置", "Settings"))
-                                .clicked()
-                            {
-                                self.open_settings();
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            });
+        let p = self.palette();
 
         // ---------- 底部状态栏 ----------
         egui::TopBottomPanel::bottom("status_bar")
@@ -946,21 +974,7 @@ impl eframe::App for App {
                         .max_rect(full)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
-                        if self.tab == Tab::Sync {
-                            if style::tab_button_sized(
-                                ui,
-                                &p,
-                                self.show_logs,
-                                t!("日志", "Logs"),
-                                egui::vec2(48.0, 20.0),
-                            )
-                            .clicked()
-                            {
-                                self.show_logs = !self.show_logs;
-                            }
-                            ui.add_space(12.0);
-                        }
-                        // 有待重传时这一格是可点的「重传」
+                        // 待重传：有待发时是可点的
                         let pending_text = if self.spool_pending > 0 {
                             format!("待重传 {}", self.spool_pending)
                         } else {
@@ -980,6 +994,46 @@ impl eframe::App for App {
                                 .clicked()
                         {
                             self.start_replay();
+                        }
+                        ui.add_space(12.0);
+                        // 设置 / 返回：原来顶部栏的齿轮，现在挪到底部状态栏
+                        let (label, active) = if self.tab == Tab::Settings {
+                            (t!("返回", "Back"), true)
+                        } else {
+                            (t!("设置", "Settings"), false)
+                        };
+                        if style::tab_button_sized(ui, &p, active, label, egui::vec2(48.0, 20.0)).clicked() {
+                            if self.tab == Tab::Settings {
+                                self.request_close_settings();
+                            } else {
+                                self.open_settings();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if style::tab_button_sized(
+                            ui,
+                            &p,
+                            self.about_open,
+                            t!("关于", "About"),
+                            egui::vec2(48.0, 20.0),
+                        )
+                        .clicked()
+                        {
+                            self.about_open = true;
+                        }
+                        ui.add_space(8.0);
+                        if self.tab == Tab::Sync {
+                            if style::tab_button_sized(
+                                ui,
+                                &p,
+                                self.show_logs,
+                                t!("日志", "Logs"),
+                                egui::vec2(48.0, 20.0),
+                            )
+                            .clicked()
+                            {
+                                self.show_logs = !self.show_logs;
+                            }
                         }
                     },
                 );
@@ -1325,6 +1379,9 @@ impl App {
                 {
                     self.start_test_mqtt();
                 }
+                if self.testing {
+                    ui.spinner();
+                }
                 ui.add_space(8.0);
                 if ui
                     .add_enabled(
@@ -1343,6 +1400,17 @@ impl App {
                     self.start_replay();
                 }
             });
+            // MQTT 测试结果：直接显示在卡片里，不只在状态栏/日志里一闪而过
+            if let Some((text, level)) = &self.mqtt_test {
+                ui.add_space(10.0);
+                let color = match level {
+                    LogLevel::Success => p.success,
+                    LogLevel::Warn => p.warn,
+                    LogLevel::Error => p.error,
+                    LogLevel::Info => p.info,
+                };
+                style::status_banner(ui, p, color, text);
+            }
         });
     }
 
@@ -1625,37 +1693,13 @@ impl App {
                 t!("设备", "Device"),
                 "settings_device",
                 t!(
-                    "留空表示自动挑第一台像佳明手表的设备；填了就按名字 / 标识匹配。",
-                    "Leave blank to auto-pick the first Garmin-looking watch; otherwise match by name or id."
+                    "设备在同步页扫描结果里点选；这里只管扫描时长和下载完是否归档。",
+                    "Pick the watch from the scan results; here you only set scan duration and archiving."
                 ),
             );
             ui.add_space(12.0);
             style::toggle_row(ui, p, t!("启用 BLE 直连", "Use BLE"), &mut self.cfg.source.ble);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() * 0.48);
-                    field(
-                        ui,
-                        p,
-                        t!("设备名筛选", "Name filter"),
-                        &mut self.cfg.source.ble_name,
-                        t!("留空自动", "auto"),
-                        false,
-                    );
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() * 0.48);
-                    field(
-                        ui,
-                        p,
-                        t!("设备标识筛选", "Id filter"),
-                        &mut self.cfg.source.ble_mac,
-                        t!("留空自动", "auto"),
-                        false,
-                    );
-                });
-            });
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.colored_label(p.muted, t!("扫描时长", "Scan duration"));
                 ui.add(egui::DragValue::new(&mut self.cfg.source.ble_scan_secs).range(3..=60));
@@ -1733,6 +1777,94 @@ impl App {
                         "Comma separated, e.g. FIT_TYPE_4,FIT_TYPE_32; blank uses the default set."
                     ),
                 );
+            });
+        });
+
+        ui.add_space(10.0);
+        // ---------- 启动与计划 ----------
+        style::card(p).show(ui, |ui| {
+            style::fill_card_width(ui);
+            style::card_title_with_help(
+                ui,
+                p,
+                t!("启动与计划", "Startup & schedule"),
+                "settings_schedule",
+                t!(
+                    "开机启动会写入系统自启项；定时同步按固定间隔自动连手表取新文件（没有新文件时不会发任何消息）。",
+                    "Autostart registers the app with the OS; scheduled sync connects on a fixed interval and publishes nothing when there is nothing new."
+                ),
+            );
+            ui.add_space(12.0);
+            let on = self.cfg.behavior.autostart;
+            style::toggle_row(
+                ui,
+                p,
+                t!("开机启动", "Start at login"),
+                &mut self.cfg.behavior.autostart,
+            );
+            if self.cfg.behavior.autostart != on {
+                // 切换时立刻写入 / 移除系统自启项，不等保存
+                self.apply_autostart();
+            }
+            ui.add_space(2.0);
+            ui.colored_label(
+                p.muted,
+                format!(
+                    "{} · {}",
+                    autostart::platform_hint(),
+                    if self.autostart_on {
+                        t!("当前已登记", "registered now")
+                    } else {
+                        t!("当前未登记", "not registered")
+                    }
+                ),
+            );
+            ui.add_space(12.0);
+            style::toggle_row(
+                ui,
+                p,
+                t!("定时同步", "Scheduled sync"),
+                &mut self.cfg.behavior.schedule_enabled,
+            );
+            ui.horizontal(|ui| {
+                ui.colored_label(p.muted, t!("间隔", "Every"));
+                ui.add_enabled(
+                    self.cfg.behavior.schedule_enabled,
+                    egui::DragValue::new(&mut self.cfg.behavior.schedule_mins).range(5..=1440),
+                );
+                ui.colored_label(p.muted, t!("分钟", "min"));
+                ui.add_space(12.0);
+                if let Some(left) = self.schedule_countdown() {
+                    ui.colored_label(
+                        p.info,
+                        format!(
+                            "{} {:.0} {}",
+                            t!("下次", "next in"),
+                            (left.as_secs_f32() / 60.0).ceil(),
+                            t!("分钟", "min")
+                        ),
+                    );
+                }
+            });
+            ui.add_space(12.0);
+            style::toggle_row(
+                ui,
+                p,
+                t!("启动后自动同步一次", "Sync once on launch"),
+                &mut self.cfg.behavior.sync_on_start,
+            );
+            ui.add_space(12.0);
+            style::toggle_row(
+                ui,
+                p,
+                t!("启动时检查更新", "Check for updates on launch"),
+                &mut self.cfg.behavior.auto_check_update,
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(p.muted, t!("日志保留", "Log lines"));
+                ui.add(egui::DragValue::new(&mut self.cfg.behavior.log_lines).range(50..=5000).speed(50));
+                ui.colored_label(p.muted, t!("行", "lines"));
             });
         });
 
@@ -1917,7 +2049,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("GarminWong 设备同步")
+                        egui::RichText::new("GarminWong")
                             .strong()
                             .size(18.0)
                             .color(p.text),
@@ -1929,23 +2061,43 @@ impl App {
                             .color(p.muted),
                     );
                     ui.add_space(10.0);
+                    // 按钮组水平居中：secondary/primary 按钮最小宽 96，
+                    // 按实际文字宽度算整行宽度再补左间距（egui 的 horizontal 默认铺满整行，
+                    // 用 vertical_centered 或 centered_and_justified 都会把窗口撑高 / 撑宽）。
+                    let mut buttons: Vec<(&str, bool)> =
+                        vec![(t!("检查并更新", "Check for updates"), false)];
+                    if self.update_url.is_some() {
+                        buttons.push((t!("打开下载页", "Download"), true));
+                    }
+                    let gap = 8.0;
+                    let widths: Vec<f32> = buttons
+                        .iter()
+                        .map(|(label, _)| 96.0_f32.max(style::text_width(ui, label, 14.0) + 8.0))
+                        .collect();
+                    let total: f32 =
+                        widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+                    let pad = ((ui.available_width() - total) / 2.0).max(0.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                style::secondary_button(p, t!("检查并更新", "Check for updates")),
-                            )
-                            .clicked()
-                        {
-                            self.check_update();
-                        }
-                        if let Some(url) = &self.update_url {
-                            if ui
-                                .add(style::primary_button(p, t!("打开下载页", "Download")))
-                                .on_hover_text(url.clone())
-                                .clicked()
-                            {
-                                self.open_release_page(ctx);
+                        ui.add_space(pad);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for ((label, primary), w) in buttons.iter().zip(widths.iter()) {
+                            let button = if *primary {
+                                style::primary_button(p, label)
+                            } else {
+                                style::secondary_button(p, label)
+                            }
+                            .min_size(egui::vec2(*w, 32.0));
+                            let resp = if *primary {
+                                ui.add(button)
+                            } else {
+                                ui.add_enabled(!busy, button)
+                            };
+                            if resp.clicked() {
+                                if *primary {
+                                    self.open_release_page(ctx);
+                                } else {
+                                    self.check_update();
+                                }
                             }
                         }
                     });
@@ -1966,7 +2118,6 @@ impl App {
                 });
                 ui.add_space(8.0);
                 about_row(ui, p, t!("项目", "Project"), "github.com/redgreat/garminwong");
-                about_row(ui, p, t!("数据去向", "Destination"), "只发 MQTT（不登录 / 不导入 Garmin Connect）");
                 about_row(ui, p, t!("设备协议", "Protocol"), "Garmin ML/MLR + GFDI over BLE");
                 about_row(ui, p, t!("作者", "Author"), "wangcw");
                 ui.add_space(6.0);

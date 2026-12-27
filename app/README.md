@@ -11,8 +11,9 @@
 - [x] 归一化 JSON（`fit.index`、`activity.summary`、`activity.track`、`monitor.samples`、`sleep.stages`、`sleep.summary`、`hrv.summary`、`fit.meta`）
 - [x] MQTT 发布：`fit.begin / fit.chunk / fit.end`，QoS 1 等 PUBACK，失败消息落 spool 重放；retained 状态 `online/offline`
 - [x] 本地同步状态（`state.json`，按内容 sha256 去重）
-- [x] 图形界面（egui/eframe，版式照 `racewong`）：标题栏、状态栏、可拖高日志抽屉、深色/浅色主题、关于窗口、检查更新
+- [x] 图形界面（egui/eframe，版式照 `racewong`）：状态栏、可拖高日志抽屉、深色/浅色主题、关于窗口、检查更新
 - [x] 蓝牙扫描结果列表（佳明优先排序 + RSSI）、点击选中、连接记录落盘（`connections.json`）
+- [x] 开机启动（macOS LaunchAgent / Windows Run 键 / Linux autostart）、定时同步、启动后自动同步
 - [x] 托盘（Windows/macOS，关闭窗口收进托盘）
 - [x] MQTT broker 端到端联调（`tests/mini_broker.py` + `tests/e2e_mqtt.py`）
 
@@ -23,12 +24,15 @@
 
 ## 界面
 
-- **标题栏**：页面标题 + 右上角齿轮（设置）/ 信息（关于）；设置页左上角是返回，有未保存修改时会弹窗确认。
+- **窗口标题**：只有系统标题栏，标题为 `GarminWong`；页内不再重复一套标题和齿轮按钮。
 - **同步页**：中间大圆钮（开始同步 / 取消，圆环显示下载+发布进度）、三个描边键（扫描设备 / 测试 MQTT / 重传缓存）、
   扫描结果列表（点一行即选中，佳明设备带徽标）、发布通道摘要、运行结果（结论横幅 + 指标 + 阶段条 + 错误明细）、连接记录。
-- **设置页**：外观（深色 / 浅色）、MQTT、设备（BLE 筛选）、发布（raw / normalized / both）、行为；底部保存 / 放弃 / 恢复默认。
-- **状态栏**（30px）：状态点（运行中呼吸闪烁）+ 阶段文字；右侧「待重传 N」（可点补传）与「日志」开关。
+- **设置页**：外观（深色 / 浅色）、MQTT、设备（BLE 直连 / 扫描时长 / 归档）、发布（raw / normalized / both）、
+  启动与计划（开机启动 / 定时同步 / 启动后自动同步 / 启动时检查更新 / 日志保留行数）、行为；底部保存 / 放弃 / 恢复默认。
+  设备不再有名称筛选框，直接在同步页扫描结果里点选。
+- **状态栏**（30px）：状态点（运行中呼吸闪烁）+ 阶段文字；右侧「待重传 N」（可点补传）+「设置 / 返回」+「关于」+「日志」。
 - **日志抽屉**：可拖高，带时间戳与级别徽标。
+- **测试 MQTT**：结果直接显示在发布通道卡底部（绿色成功 / 红色失败原因），不再只写日志一闪而过。
 - 主题随 `gui.theme` 持久化，切换立即生效（含系统标题栏）。
 
 ## 构建与测试
@@ -67,7 +71,7 @@ pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
 - macOS 包是 **ad-hoc 签名、未公证**，首次打开需要手动放行一次。按下面的顺序选一种（**不要**在 `/Applications` 里用 `xattr`，见下）：
   1. **直接双击 `.pkg` 安装**（推荐）：安装器写入 `/Applications` 的 app 不带隔离属性，装完即可打开。
   2. **dmg + 用户目录**：把 app 拖到 `~/Applications`（没有就新建），然后
-     `xattr -dr com.apple.quarantine ~/Applications/"GarminWong 同步.app"`，再双击打开。
+     `xattr -dr com.apple.quarantine ~/Applications/"GarminWong.app"`，再双击打开。
   3. **dmg + /Applications**：拖进去后**右键 → 打开**（或双击后在「系统设置 → 隐私与安全性」点「仍要打开」），只需一次。
 
   > 为什么 `xattr -dr com.apple.quarantine "/Applications/xxx.app"` 会报 `Operation not permitted`：

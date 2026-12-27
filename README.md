@@ -2,6 +2,13 @@
 
 佳明 Connect 健康数据自动采集工具，定时获取活动、心率、睡眠、压力、血氧、呼吸、HRV 等数据并存储至 PostgreSQL。
 
+> **桌面客户端（`app/`）**：Rust + egui 写的 macOS / Windows / Linux 客户端，
+> 通过 BLE 直连佳明手表取 FIT 文件，只发布到 MQTT（不登录 Garmin Connect、不写数据库）。
+> 安装包在 [Releases](https://github.com/redgreat/garminwong/releases)，使用说明见 [`app/README.md`](app/README.md)。
+>
+> 桌面客户端与本目录下的 Python 采集脚本是两条独立链路：前者只负责「设备 → MQTT」，
+> 消费端（入库 / 展示）由你自己写。
+
 ## 功能
 
 - 🏃 **活动数据** — 汇总信息 + GPS 轨迹点
