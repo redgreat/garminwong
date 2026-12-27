@@ -14,7 +14,7 @@ use crate::gfdi::{
     self, CobsStream, CompressedReceiver, ControlMessage, DeviceInformation, DirectoryEntry,
     FileReceiver, MlrPacket,
 };
-use crate::model::{fit_type_data_type, DeviceInfo, FitFile};
+use crate::model::{fit_type_data_type, DeviceInfo};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -1015,6 +1015,58 @@ pub struct BleDownloaded {
     pub data: Vec<u8>,
 }
 
+/// 同步过程中的事件（界面用它画进度环、阶段条和日志）。
+#[derive(Debug, Clone)]
+pub enum BleEvent {
+    /// 已连上设备（蓝牙名）
+    Connected { name: String },
+    /// 目录拉取完成
+    Directory { total: usize },
+    /// 准备下载第 index / total 个文件
+    DownloadStart {
+        name: String,
+        index: usize,
+        total: usize,
+        size: u64,
+    },
+    DownloadDone {
+        name: String,
+        index: usize,
+        total: usize,
+        size: usize,
+    },
+    DownloadFailed {
+        name: String,
+        index: usize,
+        total: usize,
+        error: String,
+    },
+    /// 类型不匹配 / 文件过大等原因跳过
+    Skipped { name: String, reason: String },
+    /// 开始往 MQTT 发布（共 total 个文件）
+    PublishStart { total: usize },
+    /// 第 index / total 个文件发布完成
+    Published {
+        index: usize,
+        total: usize,
+        file: String,
+        messages: usize,
+    },
+    /// 用户点了取消（当前文件下载完之后停止）
+    Cancelled,
+    Finished,
+}
+
+/// 事件回调：界面把事件塞进通道，主线程每帧取一次。
+pub type EventSink = Arc<std::sync::Mutex<Box<dyn FnMut(BleEvent) + Send>>>;
+
+/// 往事件回调里投一条；回调没装或已中毒都当没发生（界面掉了不该影响同步）。
+pub fn emit_event(sink: &EventSink, event: BleEvent) {
+    if let Ok(mut cb) = sink.lock() {
+        cb(event);
+    }
+}
+
 /// 默认同步的 FIT 类型（与 Gadgetbridge FILE_TYPES_TO_PROCESS 对齐）。
 pub const DEFAULT_FIT_SUBTYPES: &[u8] = &[4, 32, 44, 49, 68, 73];
 
@@ -1048,6 +1100,10 @@ pub struct BleSession {
     pub supported_types: Vec<gfdi::SupportedFileType>,
     /// 进度回调（下载了哪个文件）
     pub on_progress: Option<Box<dyn FnMut(&str) + Send>>,
+    /// 结构化事件回调（界面进度）
+    pub on_event: Option<EventSink>,
+    /// 取消标志：置 true 后，当前文件下载完就停止（BLE 的等待无法中途打断）。
+    pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl BleSession {
@@ -1068,6 +1124,8 @@ impl BleSession {
             directory: Vec::new(),
             supported_types: Vec::new(),
             on_progress: None,
+            on_event: None,
+            cancel_flag: None,
         }
     }
 
@@ -1075,6 +1133,19 @@ impl BleSession {
         if let Some(cb) = self.on_progress.as_mut() {
             cb(msg);
         }
+    }
+
+    fn emit(&self, event: BleEvent) {
+        if let Some(sink) = &self.on_event {
+            emit_event(sink, event);
+        }
+    }
+
+    /// 用户是否已经点了取消。
+    pub fn cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// 握手 + 拉取 5031 支持类型（不阻塞）。
@@ -1183,12 +1254,28 @@ impl BleSession {
     }
 
     /// 完整同步：返回所有下载的 FIT 文件。
+    ///
+    /// `timeout` 传 `Duration::ZERO` 时用 [`BleSyncOptions::download_timeout`]。
     pub async fn sync_all(&mut self, timeout: Duration) -> Result<Vec<BleDownloaded>, String> {
+        let timeout = if timeout.is_zero() {
+            self.options.download_timeout
+        } else {
+            timeout
+        };
+        let name = self.link.transport().name();
+        self.emit(BleEvent::Connected { name });
         self.start(timeout).await?;
         let dir = self.fetch_directory(timeout).await?;
         self.progress(&format!("目录共 {} 项", dir.len()));
+        // 先数一遍要下载几个：进度环需要总数
+        let total = dir
+            .iter()
+            .filter(|e| e.is_fit() && self.options.wants(e))
+            .count();
+        self.emit(BleEvent::Directory { total });
         let device = self.device_info();
         let mut out = Vec::new();
+        let mut index = 0usize;
         for entry in dir {
             if !entry.is_fit() || !self.options.wants(&entry) {
                 continue;
@@ -1199,19 +1286,42 @@ impl BleSession {
                     entry.file_name(),
                     entry.file_size
                 ));
+                self.emit(BleEvent::Skipped {
+                    name: entry.file_name(),
+                    reason: format!("{} 字节超过上限", entry.file_size),
+                });
                 continue;
             }
+            if self.cancelled() {
+                self.progress("已取消：停止继续下载");
+                self.emit(BleEvent::Cancelled);
+                break;
+            }
+            index += 1;
             let name = entry.file_name();
             self.progress(&format!("下载 {name}（{} 字节）", entry.file_size));
+            self.emit(BleEvent::DownloadStart {
+                name: name.clone(),
+                index,
+                total,
+                size: entry.file_size as u64,
+            });
             match self.download_entry(&entry, timeout).await {
                 Ok(data) => {
                     let fit_type = entry.file_type_label();
+                    let size = data.len();
                     out.push(BleDownloaded {
                         device: device.clone(),
-                        file_name: name,
+                        file_name: name.clone(),
                         fit_type: fit_type.clone(),
                         data_type: fit_type_data_type(&fit_type),
                         data,
+                    });
+                    self.emit(BleEvent::DownloadDone {
+                        name: name.clone(),
+                        index,
+                        total,
+                        size,
                     });
                     if self.options.archive_after {
                         let _ = self.link.set_file_flag(entry.file_index, gfdi::FILE_FLAG_ARCHIVE).await;
@@ -1220,6 +1330,12 @@ impl BleSession {
                 }
                 Err(e) => {
                     self.progress(&format!("下载 {name} 失败: {e}"));
+                    self.emit(BleEvent::DownloadFailed {
+                        name: name.clone(),
+                        index,
+                        total,
+                        error: e.clone(),
+                    });
                     let _ = self.link.cancel_current().await;
                 }
             }
@@ -1228,6 +1344,7 @@ impl BleSession {
             .link
             .send_system_event(gfdi::EVENT_SYNC_COMPLETE, 0)
             .await;
+        self.emit(BleEvent::Finished);
         Ok(out)
     }
 
@@ -1261,27 +1378,11 @@ impl BleSession {
         Ok(data)
     }
 
-    fn link_current_mut(&mut self) -> Option<&mut CurrentTransfer> {
-        self.link.current_file_mut()
-    }
 }
 
 impl BleLink {
     fn current_file_mut(&mut self) -> Option<&mut CurrentTransfer> {
         self.current_file.as_mut()
-    }
-}
-
-/// 把下载到的 BLE 文件转成 `FitFile`（路径用文件名占位，供发布流程复用）。
-pub fn downloaded_to_fit_file(d: &BleDownloaded) -> FitFile {
-    FitFile {
-        device: d.device.clone(),
-        path: std::path::PathBuf::from(&d.file_name),
-        file_name: d.file_name.clone(),
-        fit_type: d.fit_type.clone(),
-        data_type: d.data_type.clone(),
-        size: d.data.len() as u64,
-        modified: None,
     }
 }
 

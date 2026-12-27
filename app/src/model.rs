@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -7,17 +6,6 @@ pub struct DeviceInfo {
     pub model: String,
     pub firmware: String,
     pub source: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FitFile {
-    pub device: DeviceInfo,
-    pub path: PathBuf,
-    pub file_name: String,
-    pub fit_type: String,
-    pub data_type: String,
-    pub size: u64,
-    pub modified: Option<String>,
 }
 
 /// FIT_TYPE_x 对应的归一化数据类型名（对应 Garmin 表/消费端约定）。

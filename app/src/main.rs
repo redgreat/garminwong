@@ -1,40 +1,54 @@
 //! GarminWong 桌面客户端：直接从佳明设备抽取 FIT 文件，只通过 MQTT 发布。
 //!
 //! 不登录 Garmin Connect、不导入 Garmin Connect、不写消费端数据库。
+//! 数据来源只有 BLE 直连（ML/MLR + GFDI），出口只有 MQTT。
 
 // Windows 发布版不弹控制台窗口（GUI 子系统）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
 mod fit;
-mod garmin_xml;
 mod gfdi;
+mod history;
+mod log;
 mod model;
 mod mqtt;
 mod publish;
 mod source;
 mod spool;
 mod state;
+mod style;
 mod sync;
 mod tray;
 mod ui;
+mod updater;
 
 use config::Config;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// 界面文案：第一个参数是中文，第二个是英文占位。
+///
+/// 界面目前只有中文，但 `style.rs` 里的提示文字都写成 `t!("返回", "Back")`
+/// 的形式，日后要加语言切换时不用逐条改调用点。
+#[macro_export]
+macro_rules! t {
+    ($zh:expr, $en:expr) => {
+        $zh
+    };
+}
+
 fn usage() {
     eprintln!(
-        "garminwong {} — Garmin 设备数据抽取（仅 MQTT，不导入 Garmin Connect）\n\
+        "garminwong {} — 佳明设备数据抽取（BLE 直连 → MQTT，不导入 Garmin Connect）\n\
          用法:\n  \
            garminwong [--config <path>]                     启动图形界面（默认）\n  \
-           garminwong [--config <path>] scan [--json]        扫描缓存/U盘 FIT 文件\n  \
-           garminwong [--config <path>] check                测试 MQTT broker 连接\n  \
-           garminwong [--config <path>] sync [--dry-run]     同步缓存/U盘 FIT 到 MQTT\n  \
-           garminwong [--config <path>] ble-scan [--json]    扫描 BLE 佳明设备\n  \
-           garminwong [--config <path>] ble-sync [--mock] [--dry-run] [设备名]\n  \
-           garminwong [--config <path>] gui                  启动图形界面\n  \
-           garminwong [--config <path>] init-config          写入示例配置\n",
+           garminwong [--config <path>] ble-scan [--json]   扫描附近的蓝牙设备\n  \
+           garminwong [--config <path>] ble-sync [设备名或id] [--mock] [--dry-run]\n  \
+           garminwong [--config <path>] check               测试 MQTT broker 连接\n  \
+           garminwong [--config <path>] replay              补传上次失败的缓存消息\n  \
+           garminwong [--config <path>] history             打印连接记录\n  \
+           garminwong [--config <path>] init-config         写入示例配置\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -61,8 +75,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 fn print_report(report: &sync::SyncReport, dry_run: bool) {
     println!(
-        "同步完成: 设备 {} 台，发现 {} 个文件，发布 {} 个（{} 条消息），跳过 {} 个",
-        report.devices,
+        "同步完成: 发现 {} 个文件，发布 {} 个（{} 条消息），跳过 {} 个",
         report.files_found,
         report.files_published,
         report.messages_published,
@@ -112,32 +125,11 @@ fn main() {
                 }
             }
         }
-        "scan" => {
-            let cfg = load_config(&config_path);
-            let files = sync::discover_files(&cfg);
-            if rest.iter().any(|a| a == "--json") {
-                println!("{}", serde_json::to_string_pretty(&files).unwrap_or_default());
-            } else {
-                println!("发现 {} 个 FIT 文件：", files.len());
-                for f in &files {
-                    println!(
-                        "[{}] {} {} (fw {})  {}  {}  {}  {} 字节\n    {}",
-                        f.device.source,
-                        f.device.model,
-                        f.device.serial,
-                        if f.device.firmware.is_empty() { "-" } else { &f.device.firmware },
-                        f.fit_type,
-                        f.data_type,
-                        f.file_name,
-                        f.size,
-                        f.path.display()
-                    );
-                }
-            }
-        }
         "ble-scan" => {
+            let cfg = load_config(&config_path);
             let rt = runtime();
-            match rt.block_on(source::ble::scan(Duration::from_secs(8))) {
+            let secs = cfg.source.ble_scan_secs.clamp(3, 60);
+            match rt.block_on(source::ble::scan(Duration::from_secs(secs))) {
                 Ok(devices) => {
                     if rest.iter().any(|a| a == "--json") {
                         println!("{}", serde_json::to_string_pretty(&devices).unwrap_or_default());
@@ -147,7 +139,7 @@ fn main() {
                             println!(
                                 "{}  {}  {}  RSSI={}",
                                 if d.is_garmin { "[佳明]" } else { "[其它]" },
-                                d.name,
+                                if d.name.is_empty() { "(无名)" } else { &d.name },
                                 d.id,
                                 d.rssi.map(|r| r.to_string()).unwrap_or_else(|| "-".to_string())
                             );
@@ -163,32 +155,47 @@ fn main() {
         "check" => {
             let cfg = load_config(&config_path);
             let rt = runtime();
-            match rt.block_on(mqtt::MqttSink::connect(cfg.mqtt.clone())) {
-                Ok(sink) => {
-                    println!(
-                        "MQTT 连接成功: {}:{}",
-                        cfg.mqtt.broker,
-                        cfg.mqtt.port_or_default()
-                    );
-                    rt.block_on(sink.disconnect());
-                }
+            match rt.block_on(sync::test_mqtt(&cfg)) {
+                Ok(info) => println!("{info}"),
                 Err(e) => {
                     eprintln!("MQTT 连接失败: {e}");
                     std::process::exit(1);
                 }
             }
         }
-        "sync" => {
+        "replay" => {
             let cfg = load_config(&config_path);
-            let dry_run = rest.iter().any(|a| a == "--dry-run");
             let rt = runtime();
-            match rt.block_on(sync::run(&cfg, dry_run)) {
-                Ok(report) => print_report(&report, dry_run),
+            match rt.block_on(sync::replay(&cfg)) {
+                Ok(n) => println!("补传完成: {n} 条消息"),
                 Err(e) => {
-                    eprintln!("同步失败: {e}");
+                    eprintln!("补传失败: {e}");
                     std::process::exit(1);
                 }
             }
+        }
+        "history" => {
+            let history = history::History::load();
+            if let Some(last) = history.last() {
+                println!("上次选中: {} ({})", last.name, last.id);
+            }
+            println!("连接记录 {} 条：", history.records().len());
+            for r in history.records() {
+                println!(
+                    "  {}  {}  {}  {} 个文件 / {} 条消息{}",
+                    r.time_label(),
+                    if r.ok { "成功" } else { "失败" },
+                    r.name,
+                    r.files,
+                    r.messages,
+                    if r.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ({})", r.detail)
+                    }
+                );
+            }
+            println!("记录文件: {}", history.path().display());
         }
         "ble-sync" => {
             let cfg = load_config(&config_path);
@@ -196,7 +203,7 @@ fn main() {
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let filter = rest.iter().skip(1).find(|a| !a.starts_with("--")).map(|s| s.as_str());
             let rt = runtime();
-            match rt.block_on(sync::ble_sync(&cfg, filter, mock, dry_run)) {
+            match rt.block_on(sync::ble_sync(&cfg, filter, mock, dry_run, None, None)) {
                 Ok(report) => print_report(&report, dry_run),
                 Err(e) => {
                     eprintln!("BLE 同步失败: {e}");

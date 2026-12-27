@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""端到端联调：启动最小 MQTT broker，跑 garminwong 的 check/ble-sync/sync，
-校验收到的 MQTT 消息（原始 FIT 分片 + 归一化 JSON + 状态 retained）。
+"""端到端联调：启动最小 MQTT broker，跑 garminwong 的 check/ble-sync，
+校验收到的 MQTT 消息（原始 FIT 分片 + 归一化 JSON + 状态 retained + 去重）。
 
 用法：python3 tests/e2e_mqtt.py [garminwong 可执行文件路径]
 """
@@ -92,8 +92,6 @@ def main():
                     "client_id": "garminwong-e2e",
                 },
                 "source": {
-                    "usb": False,
-                    "express_cache": False,
                     "ble": True,
                     "ble_archive": True,
                 },
@@ -165,28 +163,13 @@ def main():
         assert "fit.index" in types and "activity.summary" in types and "fit.chunk" not in types
         print("[5/6] publish_mode=normalized 通过（仅归一化 JSON）")
 
-        # 真实 Express 缓存文件
-        cache_dir = tmp / "cache"
-        cache_dir.mkdir()
-        express = Path.home() / "Library/Application Support/Garmin/GarminConnect"
-        sample = next(express.rglob("*.fit"), None) if express.exists() else None
-        if sample:
-            target = cache_dir / "Forerunner 910XT-3867018309" / "Upload" / "FIT_TYPE_4"
-            target.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sample, target / "sample.fit")
-            offset = log.stat().st_size if log.exists() else 0
-            cfg_cache = write_cfg("cache", "both", {"source": {
-                "usb": False, "express_cache": True,
-                "express_cache_dir": str(cache_dir), "ble": False,
-            }})
-            run([str(BIN), "--config", str(cfg_cache), "sync"])
-            assert wait_for(lambda: len(messages_of(read_log(log, offset), "fit.end")) >= 1, timeout=10)
-            types = {obj["type"] for _, obj in messages_of(read_log(log, offset))}
-            assert {"fit.begin", "fit.chunk", "fit.end", "fit.index", "activity.summary"}.issubset(types), types
-            assert "activity.track" in types or "monitor.samples" in types, f"归一化未解析出业务记录: {types}"
-            print(f"[6/6] 真实缓存 FIT 同步通过：{sample.name} -> {sorted(types)}")
-        else:
-            print("[6/6] 未找到本机 Express 缓存 FIT，跳过真实文件同步")
+        # 同一批文件再同步一次：state 去重应当全部跳过，不再发消息
+        offset = log.stat().st_size if log.exists() else 0
+        run([str(BIN), "--config", str(cfg_both), "ble-sync", "--mock"])
+        time.sleep(1.0)
+        again = messages_of(read_log(log, offset))
+        assert not again, f"重复同步仍然发了 {len(again)} 条消息（去重没生效）"
+        print("[6/6] 重复同步去重通过（第二次 0 条消息）")
 
         print("\nE2E 全部通过 ✅")
         return 0

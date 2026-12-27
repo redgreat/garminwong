@@ -1,6 +1,6 @@
 [package]
 name = "garminwong-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Garmin device data sync desktop client: extract FIT files and publish to MQTT"
 
@@ -24,6 +24,8 @@ chrono = { version = "0.4", features = ["clock"] }
 directories = "5"
 thiserror = "1"
 log = "0.4"
+# 检查 GitHub Release 更新（只读最新 tag，不自动安装）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.19"

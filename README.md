@@ -101,7 +101,7 @@ garmin:
 直接从佳明设备抽取 FIT 文件并只通过 MQTT 发布，消费端由你自己实现。
 
 - 功能与协议文档：[`app/README.md`](app/README.md)、[`doc/device-sync-plan.md`](doc/device-sync-plan.md)、[`doc/garmin-ble-protocol.md`](doc/garmin-ble-protocol.md)
-- 数据源：BLE 直连（ML/MLR + GFDI）、USB 大容量存储、Garmin Express 本地缓存
+- 数据源：只有 BLE 直连（ML/MLR + GFDI）——扫描附近设备、选中连接、记录连接历史
 - 发布：`fit.begin/chunk/end` 原始 FIT + `activity.summary` / `activity.track` / `monitor.samples` 等归一化 JSON
-- 图形界面（egui）+ 托盘，支持 macOS / Windows / Linux
+- 图形界面（egui，深色/浅色主题）+ 托盘，支持 macOS / Windows / Linux
 - 下载预编译安装包：仓库 **Releases** 页面（macOS 提供 Apple Silicon 的 `.dmg` 与 `.pkg`）

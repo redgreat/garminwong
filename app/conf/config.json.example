@@ -1,6 +1,6 @@
 {
   "mqtt": {
-    "broker": "127.0.0.1",
+    "broker": "192.168.1.10",
     "port": 1883,
     "user": "",
     "password": "",
@@ -9,13 +9,11 @@
     "keepalive_secs": 60
   },
   "source": {
-    "usb": true,
-    "express_cache": true,
-    "express_cache_dir": "",
-    "ble": false,
+    "ble": true,
     "ble_name": "",
     "ble_mac": "",
-    "ble_archive": true
+    "ble_archive": true,
+    "ble_scan_secs": 8
   },
   "sync": {
     "chunk_bytes": 5120,
@@ -25,8 +23,9 @@
     "fit_types": []
   },
   "gui": {
-    "width": 940.0,
-    "height": 660.0,
-    "close_to_tray": true
+    "width": 960.0,
+    "height": 680.0,
+    "close_to_tray": true,
+    "theme": "dark"
   }
 }

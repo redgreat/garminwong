@@ -141,7 +141,7 @@ release_notes() {
 
 ```
 mkdir -p ~/Applications
-cp -R "/Volumes/GarminWong 同步 0.1.0/GarminWong 同步.app" ~/Applications/
+cp -R /Volumes/"GarminWong 同步"*"/GarminWong 同步.app" ~/Applications/
 xattr -dr com.apple.quarantine ~/Applications/"GarminWong 同步.app"
 open ~/Applications/"GarminWong 同步.app"
 ```
@@ -152,10 +152,14 @@ open ~/Applications/"GarminWong 同步.app"
 
 ## 使用
 
-1. 启动后在「设置」页填写 MQTT broker（地址、端口、用户名密码、topic 前缀）。
-2. 「设备」页点「扫描 BLE 设备」或直接「BLE 直连同步」；也可点「同步缓存/U盘」读取
-   Garmin Express 缓存与 USB 大容量存储里的 FIT 文件。
-3. 发布模式 `raw` 只发原始 FIT 分片，`normalized` 只发归一化 JSON，`both` 两者都发。
+1. 启动后在「设置」页填写 MQTT broker（地址、端口、用户名密码、topic 前缀），可以点「测试连接」验证。
+2. 回到同步页点「扫描设备」，在扫描结果里点选一台佳明手表（佳明设备带徽标、排在最前面）。
+3. 点中间的大圆钮开始同步：连上手表 → 读目录 → 逐个下载 FIT → 发布到 MQTT。
+   圆环显示下载与发布进度，运行中可以点它取消（当前文件下完后停止）。
+4. 发布模式 `raw` 只发原始 FIT 分片，`normalized` 只发归一化 JSON，`both` 两者都发。
+5. 底部状态栏右侧「待重传 N」可点，把上次发布失败的消息补发出去；「日志」开关打开日志抽屉。
+
+界面支持深色 / 浅色主题（设置 → 外观），选择立即生效并记住。
 
 本客户端只发布 MQTT，不登录 / 不导入 Garmin Connect，不写消费端数据库。
 EOF

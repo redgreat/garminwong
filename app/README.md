@@ -5,27 +5,39 @@
 
 ## 当前进度
 
-- [x] 配置（`~/.config/GarminWong/config.json` 或 `--config`，字段全部可缺省）
-- [x] 数据源：Garmin Express 本地缓存（`Upload/FIT_TYPE_x/*.fit`）
-- [x] 数据源：USB 大容量存储（扫描卷上的 `GARMIN/GarminDevice.xml`，按声明的 FIT 目录读取）
-- [x] 数据源：BLE 直连（ML/MLR 传输 + GFDI 目录/文件下载状态机，含压缩 5054 与 MockDevice 全链路）
+- [x] 配置（`~/Library/Application Support/GarminWong/config.json` 或 `--config`，字段全部可缺省）
+- [x] 数据源：**只有 BLE 直连**（ML/MLR 传输 + GFDI 目录/文件下载状态机，含压缩 5054 与 MockDevice 全链路）
 - [x] FIT 完整解析（definition/data/compressed timestamp）+ sha256 幂等
 - [x] 归一化 JSON（`fit.index`、`activity.summary`、`activity.track`、`monitor.samples`、`sleep.stages`、`sleep.summary`、`hrv.summary`、`fit.meta`）
 - [x] MQTT 发布：`fit.begin / fit.chunk / fit.end`，QoS 1 等 PUBACK，失败消息落 spool 重放；retained 状态 `online/offline`
 - [x] 本地同步状态（`state.json`，按内容 sha256 去重）
-- [x] 图形界面（egui/eframe）与托盘（Windows/macOS，关闭窗口收进托盘）
+- [x] 图形界面（egui/eframe，版式照 `racewong`）：标题栏、状态栏、可拖高日志抽屉、深色/浅色主题、关于窗口、检查更新
+- [x] 蓝牙扫描结果列表（佳明优先排序 + RSSI）、点击选中、连接记录落盘（`connections.json`）
+- [x] 托盘（Windows/macOS，关闭窗口收进托盘）
 - [x] MQTT broker 端到端联调（`tests/mini_broker.py` + `tests/e2e_mqtt.py`）
 
+> 已删除的能力（按需求精简）：Garmin Express 缓存扫描、USB 挂载点扫描、本地文件上传、直传 PostgreSQL。
+> 现在只有「BLE 取数 → MQTT」一条链路。
+
 > 真机 BLE 尚未联调（本机无支持 BLE 的佳明手表）；已用 `MockDevice` 覆盖完整 ML/MLR + GFDI 报文链路。
-> GUI 已验证可正常启动且无 panic，窗口按钮与托盘菜单交互未做自动化验证。
+
+## 界面
+
+- **标题栏**：页面标题 + 右上角齿轮（设置）/ 信息（关于）；设置页左上角是返回，有未保存修改时会弹窗确认。
+- **同步页**：中间大圆钮（开始同步 / 取消，圆环显示下载+发布进度）、三个描边键（扫描设备 / 测试 MQTT / 重传缓存）、
+  扫描结果列表（点一行即选中，佳明设备带徽标）、发布通道摘要、运行结果（结论横幅 + 指标 + 阶段条 + 错误明细）、连接记录。
+- **设置页**：外观（深色 / 浅色）、MQTT、设备（BLE 筛选）、发布（raw / normalized / both）、行为；底部保存 / 放弃 / 恢复默认。
+- **状态栏**（30px）：状态点（运行中呼吸闪烁）+ 阶段文字；右侧「待重传 N」（可点补传）与「日志」开关。
+- **日志抽屉**：可拖高，带时间戳与级别徽标。
+- 主题随 `gui.theme` 持久化，切换立即生效（含系统标题栏）。
 
 ## 构建与测试
 
 ```bash
 cd app
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
-cargo test --offline
-cargo build --offline
+cargo test
+cargo build
 cargo build --release
 python3 tests/e2e_mqtt.py     # 真实 TCP MQTT 端到端联调（使用 tests/mini_broker.py）
 ```
@@ -38,7 +50,7 @@ python3 tests/e2e_mqtt.py     # 真实 TCP MQTT 端到端联调（使用 tests/m
 
 ```bash
 # 打标签 + 推送（版本号同步到 app/Cargo.toml）
-./script/release.sh --version v0.1.0
+./script/release.sh --version v0.2.0
 
 # 只在本地构建当前平台的安装包（macOS 产出 .dmg + .pkg）
 ./script/release.sh --build-only --out-dir dist
@@ -70,17 +82,18 @@ pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
 ```bash
 garminwong [--config <path>]                          # 启动图形界面（默认）
 garminwong [--config <path>] gui                      # 启动图形界面
-garminwong [--config <path>] scan [--json]            # 扫描缓存/U盘设备和 FIT 文件
 garminwong [--config <path>] ble-scan [--json]        # 扫描 BLE 蓝牙设备（标注 [佳明]）
 garminwong [--config <path>] check                    # 只做 MQTT 连接自检（CONNACK）
-garminwong [--config <path>] sync [--dry-run]         # 同步缓存/U盘 FIT 到 MQTT
-garminwong [--config <path>] ble-sync [--mock] [--dry-run] [设备名]
+garminwong [--config <path>] ble-sync [设备名或id] [--mock] [--dry-run]
                                                       # BLE 直连同步；--mock 使用模拟设备演示
+garminwong [--config <path>] replay                   # 补传上次失败的 spool 消息
+garminwong [--config <path>] history                  # 打印连接记录
 garminwong [--config <path>] init-config              # 写入示例配置
 garminwong help
 ```
 
-`ble-sync` 筛选参数：`source.ble_name`（设备名子串）与 `source.ble_mac`（btleplug Peripheral id）。
+`ble-sync` 的筛选参数可以是扫描结果里的设备 id（btleplug Peripheral id），也可以是设备名；
+都不给时按 `source.ble_name` / `source.ble_mac` 匹配，再没有就选第一台像佳明手表的设备。
 同步前需关闭手机上的 Garmin Connect / 蓝牙，避免占用设备的单个 BLE 连接。
 
 ## 配置
@@ -89,14 +102,22 @@ garminwong help
 Linux `~/.config/GarminWong/config.json`，Windows `%APPDATA%\GarminWong\config.json`。
 可用 `--config <path>` 指定，示例见 `conf/config.json.example`（也可 `garminwong init-config` 生成）。
 
-- `mqtt.broker` 为空时 `check/sync` 会直接报配置不完整。
+- `mqtt.broker` 为空时 `check/ble-sync` 会直接报配置不完整。
 - `sync.chunk_bytes` 默认 5120（base64 后约 6.8 KB，加信封 < 10 KB）；`max_packet_bytes` 默认 10240。
 - `sync.publish_mode`：`raw`（仅原始 FIT）、`normalized`（仅归一化 JSON）、`both`（默认，两者都发）。
 - `sync.fit_types`：FIT 类型白名单（如 `["FIT_TYPE_4", "FIT_TYPE_49"]`）；留空使用默认集合。
-- `source.express_cache_dir` 留空时使用系统默认 Garmin Connect 缓存目录。
-- `source.ble` 默认 `false`；`source.ble_archive` 默认 `true`（同步完成后给文件打 ARCHIVE 标志 `0x10`）。
+- `source.ble` 默认 `true`；`source.ble_archive` 默认 `true`（同步完成后给文件打 ARCHIVE 标志 `0x10`）。
+- `source.ble_scan_secs` 默认 8（扫描时长，3~60 秒）。
 - `gui.close_to_tray` 默认 `true`；关闭窗口收进托盘，通过托盘菜单「退出」或「显示主窗口」控制。
-- 测试 USB 源可用 `GARMINWONG_USB_ROOTS=/path/a:/path/b` 指定扫描根目录。
+- `gui.theme`：`dark`（默认）/ `light`。
+
+### 状态文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `state.json` | 已发布文件的 sha256，用于去重（同一文件不会重复发） |
+| `connections.json` | 连接记录（最近 50 条）+ 上次选中的设备 |
+| `spool/*.json` | 发布失败的消息，下次同步或点「重传」时补发 |
 
 ## MQTT 契约（`gw.device.v1`）
 

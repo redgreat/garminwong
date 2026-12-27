@@ -1,7 +1,12 @@
+//! 配置：MQTT 发布目标、BLE 直连参数、界面（主题 / 窗口）。
+//!
+//! 只有 BLE → MQTT 一条链路，所以配置里不再有 Garmin Express 缓存目录、
+//! USB 挂载点、PostgreSQL 连接串这类东西。
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub mqtt: MqttConfig,
@@ -10,7 +15,25 @@ pub struct Config {
     pub gui: GuiConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 界面主题。写入配置文件时是小写字符串（`dark` / `light`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Theme {
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "深色",
+            Theme::Light => "浅色",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttConfig {
     pub broker: String,
@@ -56,15 +79,21 @@ impl MqttConfig {
             self.client_id.clone()
         }
     }
+
+    /// 界面里显示的一行摘要：`broker:port`，没填就提示未配置。
+    pub fn summary(&self) -> String {
+        if self.ready() {
+            format!("{}:{}", self.broker.trim(), self.port_or_default())
+        } else {
+            "未配置 broker".to_string()
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceConfig {
-    pub usb: bool,
-    pub express_cache: bool,
-    pub express_cache_dir: String,
-    /// 是否启用 BLE 直连（ML/MLR + GFDI）
+    /// 是否启用 BLE 直连（ML/MLR + GFDI）。数据源只有这一路。
     pub ble: bool,
     /// 设备名筛选（子串匹配，留空则自动挑选第一台佳明手表）
     pub ble_name: String,
@@ -72,18 +101,18 @@ pub struct SourceConfig {
     pub ble_mac: String,
     /// 同步完成后是否给已下载文件打 ARCHIVE 标志
     pub ble_archive: bool,
+    /// 扫描时长（秒）
+    pub ble_scan_secs: u64,
 }
 
 impl Default for SourceConfig {
     fn default() -> Self {
         Self {
-            usb: true,
-            express_cache: true,
-            express_cache_dir: String::new(),
-            ble: false,
+            ble: true,
             ble_name: String::new(),
             ble_mac: String::new(),
             ble_archive: true,
+            ble_scan_secs: 8,
         }
     }
 }
@@ -93,7 +122,7 @@ pub const PUBLISH_RAW: &str = "raw";
 pub const PUBLISH_NORMALIZED: &str = "normalized";
 pub const PUBLISH_BOTH: &str = "both";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
     pub chunk_bytes: usize,
@@ -124,22 +153,33 @@ impl SyncConfig {
             _ => PUBLISH_BOTH,
         }
     }
+
+    pub fn publish_mode_label(&self) -> &'static str {
+        match self.publish_mode() {
+            PUBLISH_RAW => "仅原始 FIT",
+            PUBLISH_NORMALIZED => "仅归一化 JSON",
+            _ => "两者都发",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiConfig {
     pub width: f32,
     pub height: f32,
     pub close_to_tray: bool,
+    /// 界面主题（深色 / 浅色）
+    pub theme: Theme,
 }
 
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
-            width: 940.0,
-            height: 660.0,
+            width: 960.0,
+            height: 680.0,
             close_to_tray: true,
+            theme: Theme::Dark,
         }
     }
 }

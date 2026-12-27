@@ -1,18 +1,23 @@
+//! 同步链路：BLE 直连取 FIT → 发布到 MQTT。
+//!
+//! 只有这一条链路。以前还有「扫 Garmin Express 缓存」「扫 U 盘挂载点」
+//! 「直传 PostgreSQL」三条路，现在全部去掉：数据来源就是手表本身，
+//! 出口就是 MQTT（消费端自己写）。
+
 use crate::config::{Config, PUBLISH_NORMALIZED, PUBLISH_RAW};
-use crate::model::{fit_type_data_type, DeviceInfo, FitFile};
+use crate::model::{fit_type_data_type, DeviceInfo};
 use crate::mqtt::MqttSink;
 use crate::publish::{
     data_topic, plan_fit_messages, plan_normalized_messages, status_topic,
 };
-use crate::source::{ble, express_cache, mass_storage};
+use crate::source::ble::{self, BleEvent, BleSyncOptions, EventSink};
 use crate::spool::Spool;
 use crate::state::SyncState;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SyncReport {
     pub devices: usize,
     pub files_found: usize,
@@ -22,26 +27,32 @@ pub struct SyncReport {
     pub errors: Vec<String>,
 }
 
-pub fn discover_files(cfg: &Config) -> Vec<FitFile> {
-    let mut files = Vec::new();
-    if cfg.source.usb {
-        files.extend(mass_storage::discover());
-    }
-    if cfg.source.express_cache {
-        let override_dir = if cfg.source.express_cache_dir.trim().is_empty() {
-            None
+impl SyncReport {
+    /// 界面里的一句话总结。
+    pub fn summary(&self) -> String {
+        if self.errors.is_empty() {
+            format!(
+                "同步完成：{} 个文件，{} 条消息",
+                self.files_published, self.messages_published
+            )
         } else {
-            Some(std::path::Path::new(&cfg.source.express_cache_dir))
-        };
-        files.extend(express_cache::discover(override_dir));
+            format!(
+                "同步完成，但 {} 个文件失败（成功 {} 个 / {} 条消息）",
+                self.errors.len(),
+                self.files_published,
+                self.messages_published
+            )
+        }
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files.dedup_by(|a, b| a.path == b.path);
-    files
 }
 
 /// 发布设备在线/离线状态（retained）。
-async fn publish_status(sink: &MqttSink, cfg: &Config, device: &DeviceInfo, status: &str) -> Result<(), String> {
+async fn publish_status(
+    sink: &MqttSink,
+    cfg: &Config,
+    device: &DeviceInfo,
+    status: &str,
+) -> Result<(), String> {
     let payload = json!({
         "schema": crate::publish::SCHEMA,
         "device": {
@@ -64,13 +75,19 @@ struct Publisher<'a> {
     sink: &'a MqttSink,
     spool: &'a Spool,
     state: &'a mut SyncState,
-    state_dir: &'a PathBuf,
+    state_dir: &'a std::path::PathBuf,
     online: BTreeMap<String, DeviceInfo>,
     pub report: SyncReport,
 }
 
 impl<'a> Publisher<'a> {
-    fn new(cfg: &'a Config, sink: &'a MqttSink, spool: &'a Spool, state: &'a mut SyncState, state_dir: &'a PathBuf) -> Self {
+    fn new(
+        cfg: &'a Config,
+        sink: &'a MqttSink,
+        spool: &'a Spool,
+        state: &'a mut SyncState,
+        state_dir: &'a std::path::PathBuf,
+    ) -> Self {
         Self {
             cfg,
             sink,
@@ -179,52 +196,51 @@ async fn replay_spool(sink: &MqttSink, spool: &Spool) -> Result<usize, String> {
     Ok(n)
 }
 
-/// 缓存/U 盘数据源同步（原路径，保持兼容）。
-pub async fn run(cfg: &Config, dry_run: bool) -> Result<SyncReport, String> {
-    let files = discover_files(cfg);
-    let devices: BTreeSet<String> = files.iter().map(|f| f.device.serial.clone()).collect();
-    let mut report = SyncReport {
-        devices: devices.len(),
-        files_found: files.len(),
-        ..Default::default()
-    };
-    if dry_run {
-        return Ok(report);
-    }
-
-    let sink = MqttSink::connect(cfg.mqtt.clone()).await?;
-    let state_dir = cfg.sync.state_dir_path();
-    let spool = Spool::new(&state_dir);
-    let mut state = SyncState::load(&state_dir);
-    let mut publisher = Publisher::new(cfg, &sink, &spool, &mut state, &state_dir);
-    publisher.report.devices = devices.len();
-    publisher.report.files_found = files.len();
-    let _ = replay_spool(&sink, &spool).await;
-
-    for file in &files {
-        let data = match std::fs::read(&file.path) {
-            Ok(d) => d,
-            Err(e) => {
-                publisher.report.errors.push(format!("读取 {} 失败: {e}", file.path.display()));
-                continue;
-            }
-        };
-        if let Err(e) = publisher
-            .publish_bytes(&file.device, &file.file_name, &file.fit_type, &file.data_type, &data)
-            .await
-        {
-            publisher.report.errors.push(e);
-        }
-    }
-    publisher.finish().await
+/// spool 里待重传的消息条数（界面状态栏显示）。
+pub fn spool_pending(cfg: &Config) -> usize {
+    Spool::new(&cfg.sync.state_dir_path()).pending().len()
 }
 
-/// BLE 直连同步：可连接真实佳明手表，也可用 `--mock` 用内嵌模拟设备演示完整链路。
+/// 把上次失败的消息重新发一遍（状态栏「待重传」点击 / 结果卡「立即重传」）。
+pub async fn replay(cfg: &Config) -> Result<usize, String> {
+    if !cfg.mqtt.ready() {
+        return Err("还没填 MQTT broker".to_string());
+    }
+    let sink = MqttSink::connect(cfg.mqtt.clone()).await?;
+    let spool = Spool::new(&cfg.sync.state_dir_path());
+    let n = replay_spool(&sink, &spool).await?;
+    sink.disconnect().await;
+    Ok(n)
+}
+
+/// 只测 MQTT 连接（设置页「测试连接」）。
+pub async fn test_mqtt(cfg: &Config) -> Result<String, String> {
+    if !cfg.mqtt.ready() {
+        return Err("还没填 MQTT broker".to_string());
+    }
+    let sink = MqttSink::connect(cfg.mqtt.clone()).await?;
+    let info = format!(
+        "已连接 {} · 主题前缀 {}",
+        cfg.mqtt.summary(),
+        cfg.mqtt.topic_prefix
+    );
+    sink.disconnect().await;
+    Ok(info)
+}
+
+/// BLE 直连同步：握手 → 目录 → 逐文件下载 → 发布到 MQTT。
+///
+/// `filter` 可以是蓝牙设备 id（扫描结果里选中的那台）或设备名；`None` 时
+/// 按配置里的 `ble_name` / `ble_mac` 挑，都没有就选第一台像佳明手表的。
+/// `mock` 用内嵌模拟设备跑完整链路（不发蓝牙）。
+/// `events` 用来把过程事件推给界面。
 pub async fn ble_sync(
     cfg: &Config,
     filter: Option<&str>,
     mock: bool,
     dry_run: bool,
+    events: Option<EventSink>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<SyncReport, String> {
     let transport: std::sync::Arc<dyn ble::BleTransport> = if mock {
         std::sync::Arc::new(ble::MockTransport::new(ble::mock_device()))
@@ -241,19 +257,28 @@ pub async fn ble_sync(
         std::sync::Arc::new(ble::connect(want).await?)
     };
 
-    let opts = ble::BleSyncOptions {
+    let opts = BleSyncOptions {
         fit_types: cfg.sync.fit_types.clone(),
         archive_after: cfg.source.ble_archive,
         ..Default::default()
     };
     let mut session = ble::BleSession::new(ble::BleLink::new(transport).await, opts);
-    let downloaded = session.sync_all(std::time::Duration::from_secs(120)).await?;
-    let mut report = SyncReport {
+    session.on_event = events.clone();
+    session.cancel_flag = cancel;
+    let downloaded = session
+        .sync_all(std::time::Duration::from_secs(120))
+        .await?;
+    let report = SyncReport {
         devices: 1,
         files_found: downloaded.len(),
         ..Default::default()
     };
+    // 下完就断开：手表蓝牙马上能被 Garmin Connect 重新连上
+    let _ = session.link.transport().disconnect().await;
     if dry_run {
+        return Ok(report);
+    }
+    if downloaded.is_empty() {
         return Ok(report);
     }
 
@@ -264,19 +289,38 @@ pub async fn ble_sync(
     let mut publisher = Publisher::new(cfg, &sink, &spool, &mut state, &state_dir);
     publisher.report.devices = 1;
     publisher.report.files_found = downloaded.len();
-    let _ = replay_spool(&sink, &spool).await;
+    let replayed = replay_spool(&sink, &spool).await.unwrap_or(0);
+    if replayed > 0 {
+        log::info!("补传了 {replayed} 条上次失败的消息");
+    }
 
-    for item in &downloaded {
+    let total = downloaded.len();
+    if let Some(events) = &events {
+        ble::emit_event(events, BleEvent::PublishStart { total });
+    }
+    for (i, item) in downloaded.iter().enumerate() {
         let data_type = if item.data_type.is_empty() {
             fit_type_data_type(&item.fit_type).to_string()
         } else {
             item.data_type.clone()
         };
+        let before = publisher.report.messages_published;
         if let Err(e) = publisher
             .publish_bytes(&item.device, &item.file_name, &item.fit_type, &data_type, &item.data)
             .await
         {
             publisher.report.errors.push(format!("{}: {e}", item.file_name));
+        }
+        if let Some(events) = &events {
+            ble::emit_event(
+                events,
+                BleEvent::Published {
+                    index: i + 1,
+                    total,
+                    file: item.file_name.clone(),
+                    messages: publisher.report.messages_published - before,
+                },
+            );
         }
     }
     publisher.finish().await
