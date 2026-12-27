@@ -234,7 +234,36 @@ pub async fn test_mqtt(cfg: &Config) -> Result<String, String> {
 /// 按配置里的 `ble_name` / `ble_mac` 挑，都没有就选第一台像佳明手表的。
 /// `mock` 用内嵌模拟设备跑完整链路（不发蓝牙）。
 /// `events` 用来把过程事件推给界面。
+///
+/// 整条链路外面再套一层**总超时**：里面每一环（连接、订阅、写、握手、下载）
+/// 都有自己的超时，但那些超时是「单次操作」的；万一是我们没想到的地方挂住，
+/// 这一层保证任务一定会返回，界面上的「同步中」不会永远转下去。
 pub async fn ble_sync(
+    cfg: &Config,
+    filter: Option<&str>,
+    mock: bool,
+    dry_run: bool,
+    events: Option<EventSink>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<SyncReport, String> {
+    const TOTAL_BUDGET_SECS: u64 = 900;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(TOTAL_BUDGET_SECS),
+        ble_sync_inner(cfg, filter, mock, dry_run, events, cancel),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "同步超时（{} 分钟）：设备在这段时间里一直没有响应。\
+             请确认手表已开蓝牙、屏幕常亮，并且手机上的 Garmin Connect 已退出\
+             （手表同一时间只能连一个主机）",
+            TOTAL_BUDGET_SECS / 60
+        )),
+    }
+}
+
+async fn ble_sync_inner(
     cfg: &Config,
     filter: Option<&str>,
     mock: bool,

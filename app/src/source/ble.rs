@@ -175,12 +175,35 @@ pub mod real {
         }
     }
 
+    /// 给一段 BLE 调用套超时。
+    ///
+    /// CoreBluetooth 的回调**可能永远不来**：设备被手机占着、半死不活、
+    /// 或者权限刚被撤销。btleplug 的 `connect` / `subscribe` / `write`
+    /// 都是「发一条消息给 CB 线程，然后等回调」——回调不来就一直挂着，
+    /// 界面上的「同步中」永远转下去，也永远不报错。
+    /// 所以每一环都要有自己的超时，把「挂着」变成一句能看懂的错误。
+    async fn within<T, F>(secs: u64, what: &str, fut: F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(format!("{what}超时（{} 秒）", secs)),
+        }
+    }
+
+    /// `adapter.peripherals()` 也套超时：它同样要等 CB 线程回话。
+    async fn peripherals_of(adapter: &Adapter) -> Vec<Peripheral> {
+        match tokio::time::timeout(Duration::from_secs(4), adapter.peripherals()).await {
+            Ok(Ok(ps)) => ps,
+            _ => Vec::new(),
+        }
+    }
+
     /// 读一次 `adapter.peripherals()` 的快照（不排序，交给调用方合并）。
     async fn snapshot(adapter: &Adapter) -> Vec<ScannedDevice> {
         let mut out = Vec::new();
-        let Ok(peripherals) = adapter.peripherals().await else {
-            return out;
-        };
+        let peripherals = peripherals_of(adapter).await;
         for p in peripherals {
             let props = p.properties().await.ok().flatten();
             let sig = match props.as_ref() {
@@ -330,9 +353,8 @@ pub mod real {
         };
 
         let mut chosen: Option<(Peripheral, String)> = None;
-        if let Ok(ps) = adapter.peripherals().await {
-            chosen = pick(ps, want.map(str::to_string)).await;
-        }
+        let ps = peripherals_of(&adapter).await;
+        chosen = pick(ps, want.map(str::to_string)).await;
         if chosen.is_none() {
             adapter
                 .start_scan(ScanFilter::default())
@@ -341,9 +363,8 @@ pub mod real {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             while tokio::time::Instant::now() < deadline && chosen.is_none() {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Ok(ps) = adapter.peripherals().await {
-                    chosen = pick(ps, want.map(str::to_string)).await;
-                }
+                let ps = peripherals_of(&adapter).await;
+                chosen = pick(ps, want.map(str::to_string)).await;
             }
             let _ = adapter.stop_scan().await;
         }
@@ -357,29 +378,33 @@ pub mod real {
             );
         };
 
-        // 连接 + 服务发现套一个超时：设备半死不活时不能让用户一直等着
-        let connected = tokio::time::timeout(Duration::from_secs(25), async {
+        // 下面每一步都单独套超时。CoreBluetooth 的回调可能永远不来
+        // （设备被手机占着、半死不活、权限刚被撤销），少一个超时就会
+        // 出现「同步中」永远转下去、界面上一句错都不报的情况。
+        if let Err(e) = within(15, &format!("连接 {name} "), async {
             peripheral
                 .connect()
                 .await
-                .map_err(|e| format!("连接 {name} 失败: {e}"))?;
+                .map_err(|e| format!("连接 {name} 失败: {e}"))
+        })
+        .await
+        {
+            let _ = peripheral.disconnect().await;
+            return Err(e);
+        }
+        if let Err(e) = within(20, &format!("读取 {name} 的 GATT 服务 "), async {
             peripheral
                 .discover_services()
                 .await
-                .map_err(|e| format!("发现 GATT 服务失败: {e}"))?;
-            Ok::<(), String>(())
+                .map_err(|e| format!("发现 GATT 服务失败: {e}"))
         })
-        .await;
-        match connected {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                let _ = peripheral.disconnect().await;
-                return Err(format!("连接 {name} 超时：设备可能正被手机占用，或离得太远"));
-            }
+        .await
+        {
+            let _ = peripheral.disconnect().await;
+            return Err(e);
         }
-        let chars = peripheral
-            .characteristics();
+
+        let chars = peripheral.characteristics();
 
         let mut rx_char = None;
         let mut rx_short = 0u16;
@@ -394,21 +419,39 @@ pub mod real {
         let Some(rx_char) = rx_char else {
             let _ = peripheral.disconnect().await;
             return Err(format!(
-                "{name} 没有 Garmin 私有特征（6a4e2810..2814），可能不是佳明手表"
+                "{name} 没有 Garmin 私有特征（6a4e2810..2814），它不是佳明设备，\
+                 所以读不出 FIT 文件。请在「扫描结果」里选带「佳明」徽标的那台"
             ));
         };
         let tx_uuid = garmin_uuid(rx_short + TX_OFFSET);
         let tx_char = chars.iter().find(|c| c.uuid == tx_uuid).cloned();
-        peripheral
-            .subscribe(&rx_char)
-            .await
-            .map_err(|e| format!("订阅 RX 通知失败: {e}"))?;
+        let subscribed = within(10, &format!("订阅 {name} 的通知 "), async {
+            peripheral
+                .subscribe(&rx_char)
+                .await
+                .map_err(|e| format!("订阅 RX 通知失败: {e}"))
+        })
+        .await;
+        if let Err(e) = subscribed {
+            let _ = peripheral.disconnect().await;
+            return Err(e);
+        }
 
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let stream = peripheral
-            .notifications()
-            .await
-            .map_err(|e| format!("读取通知流失败: {e}"))?;
+        let stream = match within(5, &format!("读取 {name} 的通知流 "), async {
+            peripheral
+                .notifications()
+                .await
+                .map_err(|e| format!("读取通知流失败: {e}"))
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = peripheral.disconnect().await;
+                return Err(e);
+            }
+        };
         tokio::spawn(async move {
             let mut stream = stream;
             while let Some(n) = stream.next().await {
@@ -454,10 +497,20 @@ pub mod real {
                 } else {
                     WriteType::WithoutResponse
                 };
-                self.peripheral
-                    .write(tx, data, wt)
-                    .await
-                    .map_err(|e| TransportError::Write(e.to_string()))
+                // 写也要超时：btleplug 是「发给 CB 线程 → 等 didWriteValueFor 回调」，
+                // 设备不回应时这个 future 永远不完成，整个同步就那么挂着。
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.peripheral.write(tx, data, wt),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(TransportError::Write(e.to_string())),
+                    Err(_) => Err(TransportError::Write(
+                        "写入超时（10 秒）：设备没有响应，可能已断开或被手机抢回去".to_string(),
+                    )),
+                }
             })
         }
 

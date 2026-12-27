@@ -33,11 +33,27 @@ enum Phase {
     Idle,
     Scanning,
     Connecting,
+    /// 已连上，正在握手 / 读目录（还没开始下载）
+    Handshake,
     Downloading,
     Publishing,
     Done,
     Failed,
     Cancelled,
+}
+
+/// 选中的设备是否确定不是佳明 —— 只有这种情况才弹确认框。
+///
+/// 抽成纯函数是为了能单测。扫描结果里找不到这台设备时按「未知」处理（不拦），
+/// 免得把用户自己的手表误判成非佳明。
+fn non_garmin_selected(selected: Option<&str>, devices: &[ScannedDevice]) -> bool {
+    let Some(id) = selected else {
+        return false;
+    };
+    match devices.iter().find(|d| d.id == id) {
+        Some(d) => !d.is_garmin,
+        None => false,
+    }
 }
 
 impl Phase {
@@ -46,6 +62,7 @@ impl Phase {
             Phase::Idle => "空闲",
             Phase::Scanning => "扫描设备中",
             Phase::Connecting => "连接设备中",
+            Phase::Handshake => "握手读目录中",
             Phase::Downloading => "下载文件中",
             Phase::Publishing => "发布到 MQTT",
             Phase::Done => "同步完成",
@@ -117,6 +134,8 @@ struct App {
     phase: Phase,
     status_text: String,
     logs: Vec<(String, LogLevel, String)>,
+    /// 本次同步开始的时刻：用来做看门狗（界面层最后一道保险）
+    sync_started: Option<Instant>,
 
     scanning: bool,
     devices: Vec<ScannedDevice>,
@@ -139,6 +158,8 @@ struct App {
 
     show_logs: bool,
     confirm_close: bool,
+    /// 选中了非佳明设备时点同步：先弹一句说明，确认后才真跑
+    confirm_non_garmin: bool,
 
     about_open: bool,
     about_icon: Option<egui::TextureHandle>,
@@ -245,6 +266,7 @@ impl App {
             phase: Phase::Idle,
             status_text: "就绪".to_string(),
             logs: Vec::new(),
+            sync_started: None,
             scanning: false,
             devices: Vec::new(),
             selected: None,
@@ -259,6 +281,7 @@ impl App {
             spool_pending,
             show_logs: false,
             confirm_close: false,
+            confirm_non_garmin: false,
             about_open: false,
             about_icon: None,
             update_busy: false,
@@ -322,6 +345,55 @@ impl App {
         }
     }
 
+    /// 界面层看门狗：同步任务万一真的挂住（蓝牙栈不回调、设备半死不活），
+    /// 也要在有限时间里把状态收回来 —— 否则圆钮永远红着、一句错都不报。
+    fn watchdog(&mut self) {
+        let Some(started) = self.sync_started else {
+            return;
+        };
+        if !self.running {
+            self.sync_started = None;
+            return;
+        }
+        let elapsed = started.elapsed();
+        // 连接阶段最迟 90 秒必须连上：connect 内部每一步都有超时，
+        // 加起来远小于这个数，超了只可能是我们没想到的地方挂住了。
+        if self.phase == Phase::Connecting
+            && self.connected_name.is_none()
+            && elapsed > Duration::from_secs(90)
+        {
+            self.abort_sync(format!(
+                "连接超时（{} 秒）：设备没有响应。请确认它已开蓝牙、屏幕常亮，\
+                 并且手机上的 Garmin Connect 已退出（手表同一时间只能连一个主机）",
+                elapsed.as_secs()
+            ));
+            return;
+        }
+        // 握手 / 读目录：内部各有一次 120 秒超时，这里留 240 秒兜底
+        if self.phase == Phase::Handshake && elapsed > Duration::from_secs(240) {
+            self.abort_sync("握手读目录超时（4 分钟）：设备没有响应，已强制停止".to_string());
+            return;
+        }
+        // 整轮同步的硬上限：比 sync::ble_sync 的总超时再宽一点
+        if elapsed > Duration::from_secs(960) {
+            self.abort_sync("同步超时（16 分钟）：设备一直没有响应，已强制停止".to_string());
+        }
+    }
+
+    /// 强制结束一次卡住的同步：复位界面状态 + 落一条错误记录。
+    fn abort_sync(&mut self, message: String) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.running = false;
+        self.sync_started = None;
+        self.phase = Phase::Failed;
+        self.result_summary = message.clone();
+        self.result_level = LogLevel::Error;
+        self.status_text = message.clone();
+        self.log(LogLevel::Error, &message);
+        self.spool_pending = sync::spool_pending(&self.cfg);
+        self.record_connection(false, &message);
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -381,6 +453,7 @@ impl App {
                     duration,
                 } => {
                     self.running = false;
+                    self.sync_started = None;
                     self.last_duration = duration;
                     self.result_summary = message.clone();
                     self.result_level = if ok { LogLevel::Success } else { LogLevel::Error };
@@ -450,7 +523,8 @@ impl App {
         match ev {
             BleEvent::Connected { name } => {
                 self.connected_name = Some(name.clone());
-                self.status_text = format!("已连接 {name}");
+                self.phase = Phase::Handshake;
+                self.status_text = format!("已连接 {name}，正在握手读目录…");
                 self.log(LogLevel::Success, format!("已连接 {name}"));
             }
             BleEvent::Directory { total } => {
@@ -538,7 +612,7 @@ impl App {
                 if self.cfg.mqtt.ready() {
                     let mins = self.cfg.behavior.schedule_mins();
                     self.log(LogLevel::Info, format!("定时同步到点（每 {mins} 分钟一次）"));
-                    self.start_sync();
+                    self.auto_sync();
                 }
             }
             _ => {}
@@ -737,6 +811,32 @@ impl App {
         if self.running {
             return;
         }
+        // 选中了非佳明设备：先说清楚一定读不到，别让用户点下去干等一场。
+        // 用户仍可以「仍然试试」——有些设备名字广播得怪，但确实是佳明。
+        if non_garmin_selected(self.selected.as_deref(), &self.devices) {
+            self.confirm_non_garmin = true;
+            return;
+        }
+        self.run_sync();
+    }
+
+    /// 定时 / 启动后的自动同步：选中了非佳明设备就直接跳过，
+    /// 不弹窗打扰（后台任务不该等人点确认）。
+    fn auto_sync(&mut self) {
+        if self.running {
+            return;
+        }
+        if non_garmin_selected(self.selected.as_deref(), &self.devices) {
+            self.log(LogLevel::Warn, "选中的设备不是佳明，自动同步已跳过");
+            return;
+        }
+        self.run_sync();
+    }
+
+    fn run_sync(&mut self) {
+        if self.running {
+            return;
+        }
         if !self.cfg.mqtt.ready() {
             self.result_level = LogLevel::Warn;
             self.result_summary = "还没填 MQTT broker，先去设置页填好".to_string();
@@ -754,6 +854,7 @@ impl App {
             .unwrap_or_else(|| filter.clone().unwrap_or_else(|| "自动选择".to_string()));
 
         self.running = true;
+        self.sync_started = Some(Instant::now());
         self.phase = Phase::Connecting;
         self.progress.reset();
         self.report = None;
@@ -916,6 +1017,7 @@ impl eframe::App for App {
         self.poll_tray(ctx);
         self.handle_close(ctx);
         self.drain_events();
+        self.watchdog();
         self.tick_schedule();
         self.debug_screenshot(ctx);
         if self.running {
@@ -933,7 +1035,7 @@ impl eframe::App for App {
             self.first_frame = false;
             if self.cfg.behavior.sync_on_start && self.cfg.mqtt.ready() {
                 self.log(LogLevel::Info, "按设置启动后自动同步一次");
-                self.start_sync();
+                self.auto_sync();
             }
         }
 
@@ -1087,6 +1189,10 @@ impl eframe::App for App {
         if self.confirm_close {
             self.confirm_close_window(ctx, &p);
         }
+        // ---------- 非佳明设备确认 ----------
+        if self.confirm_non_garmin {
+            self.non_garmin_window(ctx, &p);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1101,8 +1207,8 @@ impl App {
 
     fn sync_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.device_card(ui, p);
-        ui.add_space(10.0);
-        self.publish_card(ui, p);
+        // 运行结果紧跟主卡：racewong 就是这个顺序，圆钮下面立刻能看到结论。
+        // 发布通道卡已删（设置页有同样的信息和「测试连接」），日志在底部抽屉。
         if self.report.is_some() || self.running || !self.result_summary.is_empty() {
             ui.add_space(10.0);
             self.result_card(ui, p);
@@ -1111,7 +1217,7 @@ impl App {
         self.history_card(ui, p);
     }
 
-    /// 主卡：大圆钮 + 三个描边键 + 扫描结果。
+    /// 主卡：大圆钮 + 两个描边键 + 扫描结果。
     fn device_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let selected_name = self
             .selected_device()
@@ -1221,12 +1327,9 @@ impl App {
             });
             ui.add_space(8.0);
 
-            // 三个等宽描边键：扫描设备 / 测试 MQTT / 重传缓存
-            let labels = [
-                t!("扫描设备", "Scan"),
-                t!("测试 MQTT", "Test MQTT"),
-                t!("重传缓存", "Replay"),
-            ];
+            // 两个等宽描边键：扫描设备 / 重传缓存
+            // （「测试 MQTT」已挪到设置页，这里不再重复）
+            let labels = [t!("扫描设备", "Scan"), t!("重传缓存", "Replay")];
             ui.horizontal(|ui| {
                 let gap = 12.0;
                 let bw = style::row_button_width(ui, &labels, gap, 130.0, 200.0);
@@ -1257,22 +1360,6 @@ impl App {
                     ui,
                     p,
                     labels[1],
-                    p.text,
-                    egui::vec2(bw, 34.0),
-                    !self.testing,
-                )
-                .on_hover_text(t!(
-                    "只连一次 broker 验证账号密码，不发数据",
-                    "connect to the broker once to verify credentials; publishes nothing"
-                ))
-                .clicked()
-                {
-                    self.start_test_mqtt();
-                }
-                if style::outline_button(
-                    ui,
-                    p,
-                    labels[2],
                     p.text,
                     egui::vec2(bw, 34.0),
                     !self.running && self.spool_pending > 0,
@@ -1362,91 +1449,6 @@ impl App {
         });
     }
 
-    /// 发布通道：MQTT 目标、发布模式、待重传。
-    fn publish_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        style::card(p).show(ui, |ui| {
-            style::fill_card_width(ui);
-            style::card_title(ui, p, t!("发布通道", "Publish channel"));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.colored_label(p.muted, t!("MQTT", "MQTT"));
-                ui.label(
-                    egui::RichText::new(self.cfg.mqtt.summary())
-                        .strong()
-                        .color(if self.cfg.mqtt.ready() { p.text } else { p.warn }),
-                );
-                ui.add_space(18.0);
-                ui.colored_label(p.muted, t!("主题前缀", "Topic prefix"));
-                ui.label(egui::RichText::new(&self.cfg.mqtt.topic_prefix).strong());
-                ui.add_space(18.0);
-                ui.colored_label(p.muted, t!("发布模式", "Mode"));
-                ui.label(egui::RichText::new(self.cfg.sync.publish_mode_label()).strong());
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if self.cfg.mqtt.ready() {
-                    style::status_pill(
-                        ui,
-                        p,
-                        p.success,
-                        t!("只发 MQTT，不写数据库、不登录 Garmin Connect", "MQTT only"),
-                        ui.available_width() * 0.62,
-                    );
-                } else {
-                    style::status_pill(
-                        ui,
-                        p,
-                        p.warn,
-                        t!("还没配置 broker", "broker not configured"),
-                        ui.available_width() * 0.5,
-                    );
-                }
-                ui.add_space(10.0);
-                if ui
-                    .add_enabled(!self.testing, style::secondary_button(p, t!("测试连接", "Test")))
-                    .on_hover_text(t!(
-                        "连一次 broker 验证账号密码",
-                        "connect once to verify credentials"
-                    ))
-                    .clicked()
-                {
-                    self.start_test_mqtt();
-                }
-                if self.testing {
-                    ui.spinner();
-                }
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(
-                        !self.running && self.spool_pending > 0,
-                        style::secondary_button(
-                            p,
-                            &format!("{} {}", t!("补传", "Replay"), self.spool_pending),
-                        ),
-                    )
-                    .on_hover_text(t!(
-                        "把上次失败的消息重新发一遍",
-                        "re-publish the messages cached from a failed run"
-                    ))
-                    .clicked()
-                {
-                    self.start_replay();
-                }
-            });
-            // MQTT 测试结果：直接显示在卡片里，不只在状态栏/日志里一闪而过
-            if let Some((text, level)) = &self.mqtt_test {
-                ui.add_space(10.0);
-                let color = match level {
-                    LogLevel::Success => p.success,
-                    LogLevel::Warn => p.warn,
-                    LogLevel::Error => p.error,
-                    LogLevel::Info => p.info,
-                };
-                style::status_banner(ui, p, color, text);
-            }
-        });
-    }
-
     /// 结果卡：结论横幅 + 指标 + 阶段 + 错误明细。
     fn result_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         style::card(p).show(ui, |ui| {
@@ -1479,6 +1481,33 @@ impl App {
                 };
                 style::status_banner(ui, p, color, &self.result_summary.clone());
                 ui.add_space(12.0);
+
+                // 蓝牙权限被拒时给个一键入口：重新签名会换 cdhash，
+                // macOS 就把权限打回「未决定」，每次更新都得回来点一次。
+                if cfg!(target_os = "macos")
+                    && !self.running
+                    && self.result_level == LogLevel::Error
+                    && self.result_summary.contains("蓝牙")
+                {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(t!("打开蓝牙权限设置", "Open Bluetooth settings"))
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth",
+                            ));
+                        }
+                        ui.colored_label(
+                            p.muted,
+                            t!(
+                                "在列表里允许 GarminWong，然后重新扫描",
+                                "allow GarminWong in the list, then scan again"
+                            ),
+                        );
+                    });
+                    ui.add_space(12.0);
+                }
             }
 
             // ② 指标
@@ -1519,6 +1548,7 @@ impl App {
             ];
             let reached = match self.phase {
                 Phase::Connecting => 1,
+                Phase::Handshake => 2,
                 Phase::Downloading => 3,
                 Phase::Publishing => 4,
                 Phase::Done => 5,
@@ -1539,7 +1569,39 @@ impl App {
                 }
             });
 
-            // ④ 错误明细
+            // ④ 通道状态：一行说清楚发到哪、什么模式。
+            //    （原来同步页单独有一张「发布通道」卡，设置页已经有同样的信息，
+            //      这里只留一行，不再占一整块。）
+            ui.add_space(10.0);
+            let row_w = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (color, text) = if self.cfg.mqtt.ready() {
+                    (p.success, format!("MQTT {}", self.cfg.mqtt.summary()))
+                } else {
+                    (
+                        p.warn,
+                        t!("还没配置 MQTT broker", "MQTT broker not configured").to_string(),
+                    )
+                };
+                style::status_pill(ui, p, color, &text, row_w * 0.5);
+                style::status_pill(
+                    ui,
+                    p,
+                    p.muted,
+                    &format!("{} {}", t!("主题前缀", "prefix"), self.cfg.mqtt.topic_prefix),
+                    row_w * 0.28,
+                );
+                style::status_pill(
+                    ui,
+                    p,
+                    p.muted,
+                    &self.cfg.sync.publish_mode_label(),
+                    row_w * 0.2,
+                );
+            });
+
+            // ⑤ 错误明细
             if let Some(report) = &self.report {
                 if !report.errors.is_empty() {
                     ui.add_space(12.0);
@@ -2163,6 +2225,68 @@ impl App {
         }
     }
 
+    /// 选中非佳明设备时点「开始同步」：先讲清楚为什么一定读不到。
+    fn non_garmin_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        let mut keep_open = true;
+        style::modal_shield(ctx, p);
+        let center = ctx.screen_rect().center();
+        let name = self
+            .selected_device()
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        egui::Window::new(t!("这台不是佳明设备", "Not a Garmin device"))
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(egui::pos2(center.x - 190.0, center.y - 100.0))
+            .order(egui::Order::Foreground)
+            .frame(style::window(p))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.label(format!("「{name}」没有被识别为佳明设备。"));
+                ui.add_space(8.0);
+                ui.colored_label(
+                    p.warn,
+                    t!(
+                        "佳明的 FIT 文件只能通过它自己的私有蓝牙协议（6a4e2810..2814）读出来。\
+                         非佳明设备没有这套协议，同步一定会失败，不会读到任何数据。",
+                        "Garmin FIT files can only be read through its private BLE protocol \
+                         (6a4e2810..2814). Other devices don't have it, so the sync will fail \
+                         and read nothing."
+                    ),
+                );
+                ui.add_space(6.0);
+                ui.colored_label(
+                    p.muted,
+                    t!(
+                        "如果这台确实是佳明（只是名字广播得怪），可以仍然试试。",
+                        "If this really is a Garmin with an odd broadcast name, you can still try."
+                    ),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(style::secondary_button(p, t!("仍然试试", "Try anyway")))
+                        .clicked()
+                    {
+                        self.confirm_non_garmin = false;
+                        keep_open = false;
+                        self.run_sync();
+                    }
+                    if ui
+                        .add(style::primary_button(p, t!("算了", "Cancel")))
+                        .clicked()
+                    {
+                        self.confirm_non_garmin = false;
+                        keep_open = false;
+                    }
+                });
+            });
+        if !keep_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_non_garmin = false;
+        }
+    }
+
     fn confirm_close_window(&mut self, ctx: &egui::Context, p: &Palette) {
         let mut keep_open = true;
         style::modal_shield(ctx, p);
@@ -2317,9 +2441,13 @@ fn device_row(
     painter.text(
         egui::pos2(rect.max.x - 14.0, rect.center().y + 8.0),
         egui::Align2::RIGHT_CENTER,
-        if d.is_garmin { t!("佳明设备", "Garmin") } else { t!("其它设备", "other") },
+        if d.is_garmin {
+            t!("佳明设备", "Garmin")
+        } else {
+            t!("非佳明 · 读不到", "not Garmin")
+        },
         egui::FontId::proportional(10.5),
-        p.muted,
+        if d.is_garmin { p.muted } else { p.warn },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -2369,4 +2497,35 @@ fn ellipsize(ui: &egui::Ui, text: &str, max_w: f32, font: &egui::FontId) -> Stri
         }
     }
     format!("{out}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, name: &str, is_garmin: bool) -> ScannedDevice {
+        ScannedDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+            rssi: Some(-50),
+            is_garmin,
+        }
+    }
+
+    /// 选中非佳明设备 → 要弹确认框；选中佳明 → 直接开跑。
+    #[test]
+    fn non_garmin_selected_only_blocks_known_non_garmin() {
+        let devices = vec![
+            dev("a", "RaceBox Mini S 2254300997", false),
+            dev("b", "Garmin eTrex 3856291047", true),
+        ];
+        assert!(non_garmin_selected(Some("a"), &devices));
+        assert!(!non_garmin_selected(Some("b"), &devices));
+        // 没选中 / 选中了但扫描结果里没有（设备刚消失）→ 不拦，
+        // 否则会把用户自己的手表误判成非佳明。
+        assert!(!non_garmin_selected(None, &devices));
+        assert!(!non_garmin_selected(Some("gone"), &devices));
+        // 扫描结果为空时更不能拦。
+        assert!(!non_garmin_selected(Some("a"), &[]));
+    }
 }
