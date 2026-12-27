@@ -30,10 +30,6 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             cmd: pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            cmd: bash script/release.sh --build-only --out-dir dist
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -84,9 +80,33 @@ jobs:
             dist/*.deb
           if-no-files-found: error
 
+  # macOS arm64 是主目标，单独拆成 job：GitHub 托管的 macOS arm64 runner 容量紧张，
+  # 会出现 "The job was not acquired by Runner of type hosted even after multiple attempts"
+  # —— 整个 job 直接 cancelled，一个 step 都没跑。这里配一次自动重试兜住这种抖动。
+  build-macos:
+    name: build (macos-aarch64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/macos-package
+
+  # 仅在上一轮失败 / 被取消时执行；runner 抢不到是最常见的原因。
+  build-macos-retry:
+    name: build (macos-aarch64) retry
+    needs: build-macos
+    if: needs.build-macos.result != 'success'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/macos-package
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, build-macos, build-macos-retry]
     runs-on: ubuntu-latest
     # always()：某个平台构建失败时，仍然把已经成功的平台包发布出去
     # （macOS arm64 是主目标，不能被 Linux 的依赖问题拖住）。
@@ -123,3 +143,18 @@ jobs:
             gh release create "$TAG" --title "GarminWong $TAG" --notes-file dist/release-notes.md "${files[@]}"
           fi
           echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
+
+      # 包已经传上去之后再来判断：mac 包缺失要让这次运行显式失败，
+      # 而不是静默发一个「少一个平台」的 Release。补传用 macos-release 工作流。
+      - name: 确认 macOS 安装包齐全
+        run: |
+          set -uo pipefail
+          missing=0
+          for pat in 'dist/*macos-aarch64.dmg' 'dist/*macos-aarch64.pkg'; do
+            # shellcheck disable=SC2086
+            if ! ls $pat >/dev/null 2>&1; then
+              echo "::error::缺少 ${pat#dist/} —— GitHub 托管 macOS arm64 runner 抢不到时会丢包，用 macos-release 工作流补传"
+              missing=1
+            fi
+          done
+          exit $missing

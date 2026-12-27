@@ -1,0 +1,51 @@
+name: macos-release
+
+# 只补 macOS 安装包：某个 tag 的 Release 缺 dmg / pkg 时手动跑一次即可，
+# 不用重发整个 release（Windows / Linux 的包不会被动到）。
+#
+# 典型场景：release 工作流里 build (macos-aarch64) 被 GitHub 取消，
+# 原因是托管的 macOS arm64 runner 容量不足
+# （"The job was not acquired by Runner of type hosted even after multiple attempts"）。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要补传安装包的 tag，例如 v0.2.0；留空表示最新的 Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (macos-aarch64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/macos-package
+
+      - name: 上传到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --json tagName -q .tagName)"
+            echo "未指定 tag，使用最新 Release：$TAG"
+          fi
+          gh release view "$TAG" >/dev/null || { echo "找不到 Release $TAG"; exit 1; }
+
+          shopt -s nullglob
+          files=(dist/*.pkg dist/*.dmg)
+          [ ${#files[@]} -gt 0 ] || { echo "没有产出 macOS 安装包"; exit 1; }
+          echo "补传："; ls -lh "${files[@]}"
+          gh release upload "$TAG" "${files[@]}" --clobber
+          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"

@@ -1,0 +1,62 @@
+name: macOS 安装包构建
+description: 构建并打包 macOS arm64 的 dmg / pkg（release 与 macos-release 共用）
+
+inputs:
+  target:
+    description: Rust target
+    required: false
+    default: aarch64-apple-darwin
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust stable
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: app
+
+    # macOS 的 PKG / DMG 里是同一个 ad-hoc 签名的应用，均未公证。
+    - name: Build and package
+      shell: bash
+      run: bash script/release.sh --build-only --out-dir dist
+
+    - name: 校验产物（架构 / 体积）
+      shell: bash
+      run: |
+        set -euo pipefail
+        ls -lh dist/
+
+        bin="app/target/${{ inputs.target }}/release/garminwong"
+        test -f "$bin" || { echo "::error::找不到 $bin"; exit 1; }
+        file "$bin"
+        # 主目标是 Apple Silicon：产物必须是 arm64，否则打包出来在 M 系列上跑不了。
+        if ! file "$bin" | grep -q 'arm64'; then
+          echo "::error::$bin 不是 arm64 可执行文件"
+          exit 1
+        fi
+
+        for ext in dmg pkg; do
+          f="dist/garminwong-*-macos-aarch64.$ext"
+          set -- $f
+          [ -f "$1" ] || { echo "::error::缺少 $ext 安装包"; exit 1; }
+          # 正常包体在 3MB 以上；过小说明打包时漏了 .app 主体。
+          size=$(wc -c < "$1" | tr -d ' ')
+          [ "$size" -gt 1000000 ] || { echo "::error::$1 只有 $size 字节，疑似空包"; exit 1; }
+          echo "ok: $1 ($size bytes)"
+        done
+
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: macos-aarch64
+        # 只上传最终发布文件；暂存目录 dist/.stage 含 /Applications 符号链接，
+        # 不排除的话上传器会跟随链接遍历而卡住。
+        path: |
+          dist/*.pkg
+          dist/*.dmg
+        if-no-files-found: error
