@@ -55,6 +55,11 @@ pub struct ScannedDevice {
     pub name: String,
     pub rssi: Option<i16>,
     pub is_garmin: bool,
+    /// 广播内容摘要：服务 UUID 数量、厂商数据等。
+    ///
+    /// 排查「佳明设备扫不到」时靠它判断设备到底有没有在广播 ——
+    /// 一台设备出现在列表里但 detail 是「无广播内容」，说明它只在发空包。
+    pub detail: String,
 }
 
 /// 判定广播名是否像佳明设备（参考 garmin-ble 的名字提示表）。
@@ -105,9 +110,23 @@ impl AdvSignals {
         is_garmin_adv(&self.name, &self.services, &self.manufacturer)
     }
 
-    /// 连名字和广播特征都没有，纯噪音，直接丢。
-    fn useless(&self) -> bool {
-        self.name.is_empty() && self.services.is_empty() && self.manufacturer.is_empty()
+    /// 广播内容摘要，写给用户看：到底广播了什么，才好判断「为什么认不出佳明」。
+    fn detail(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.services.is_empty() {
+            parts.push(format!("服务 {} 个", self.services.len()));
+        }
+        if let Some((id, data)) = self.manufacturer.iter().next() {
+            parts.push(format!("厂商数据 0x{id:04x}（{} 字节）", data.len()));
+        }
+        if self.services.len() + self.manufacturer.len() > 1 {
+            parts.push(format!("共 {} 项", self.services.len() + self.manufacturer.len()));
+        }
+        if parts.is_empty() {
+            t_detail_empty()
+        } else {
+            parts.join(" · ")
+        }
     }
 
     fn label(&self) -> String {
@@ -117,6 +136,11 @@ impl AdvSignals {
             self.name.clone()
         }
     }
+}
+
+/// 没有任何广播内容时的提示文案（单独一个函数，方便和别处保持一致）。
+fn t_detail_empty() -> String {
+    "无广播内容（只发空包，读不到 FIT）".to_string()
 }
 
 /// Garmin 私有 GATT 服务基址：`6A4E{xxxx}-667B-11E3-949A-0800200C9A66`。
@@ -200,6 +224,43 @@ pub mod real {
         }
     }
 
+    /// 把「这次到底看到了哪些设备」写成一句人话，附在「没找到佳明」的错误后面。
+    ///
+    /// 用户最常问的就是「附近有佳明，为什么扫不到」。只回一句「没找到」等于让人猜：
+    /// 是设备没广播、被手机占着，还是我们没认出来。把当时的设备名单一起写出来，
+    /// 这三种情况一眼就能分开。
+    async fn describe_seen(adapter: &Adapter) -> String {
+        let ps = peripherals_of(adapter).await;
+        if ps.is_empty() {
+            return "\n\n本次扫描一台设备都没看到 —— 先确认「系统设置 → 隐私与安全性 → 蓝牙」里允许了 GarminWong。"
+                .to_string();
+        }
+        let mut items: Vec<String> = Vec::new();
+        for p in ps {
+            let sig = match p.properties().await.ok().flatten() {
+                Some(pr) => AdvSignals {
+                    name: pr.local_name.clone().unwrap_or_default(),
+                    rssi: pr.rssi,
+                    services: pr.services.clone(),
+                    manufacturer: pr.manufacturer_data.clone(),
+                },
+                None => AdvSignals::default(),
+            };
+            let mut text = sig.label();
+            if sig.is_garmin() {
+                text.push_str("（识别为佳明）");
+            } else {
+                // 名字 + 广播内容 + 信号强度：光有名字根本分不清那几台「未广播名称」是谁
+                let rssi = sig.rssi.map(|r| format!("{r} dBm")).unwrap_or_default();
+                text.push_str(&format!("（{}，{}）", sig.detail(), rssi));
+            }
+            items.push(text);
+        }
+        items.sort();
+        items.dedup();
+        format!("\n\n本次扫描看到 {} 台：{}", items.len(), items.join("、"))
+    }
+
     /// 读一次 `adapter.peripherals()` 的快照（不排序，交给调用方合并）。
     async fn snapshot(adapter: &Adapter) -> Vec<ScannedDevice> {
         let mut out = Vec::new();
@@ -215,14 +276,14 @@ pub mod real {
                 },
                 None => AdvSignals::default(),
             };
-            if sig.useless() {
-                continue;
-            }
+            // 不再丢「什么都没广播」的设备：排查「佳明扫不到」时，
+            // 一台只发空包的设备比彻底看不见更有用 —— 至少知道它在这儿。
             out.push(ScannedDevice {
                 id: p.id().to_string(),
                 is_garmin: sig.is_garmin(),
                 name: sig.label(),
                 rssi: sig.rssi,
+                detail: sig.detail(),
             });
         }
         out
@@ -369,13 +430,18 @@ pub mod real {
             let _ = adapter.stop_scan().await;
         }
         let Some((peripheral, name)) = chosen else {
-            return Err(
-                "扫描期间没有找到可用的佳明设备。请确认：① 设备蓝牙已开、屏幕常亮；\
-                 ② 手机上的 Garmin Connect 已退出（或先关掉手机蓝牙），\
-                 因为手表同一时间只能连一个主机，被手机占着就不会对外广播；\
-                 ③ 在「扫描结果」里手动选中那台设备再重试"
-                    .to_string(),
+            // 把当时的设备名单一起带上：否则「没找到佳明」和「蓝牙根本没权限」
+            // 在界面上长得一模一样，用户只能干猜。
+            let mut msg = String::from(
+                "扫描期间没有找到可用的佳明设备。\n\
+                 【最可能的原因】佳明设备平时不对外广播，必须在设备上进入「配对手机」界面才会发广播：\n\
+                 · eTrex / GPSMAP 手持机：菜单 → 设置 → 蓝牙 → 配对智能手机（屏幕停在这个界面别退出）\n\
+                 · vivosmart / 手表：长按 → 设置 → 手机 → 配对\n\
+                 停在配对界面后，再回来点「扫描设备」。\n\
+                 另外确认：手机上的 Garmin Connect 已退出（手表同时只能连一个主机，被手机占着就不广播）。",
             );
+            msg.push_str(&describe_seen(&adapter).await);
+            return Err(msg);
         };
 
         // 下面每一步都单独套超时。CoreBluetooth 的回调可能永远不来

@@ -351,11 +351,12 @@ impl App {
     }
 
     fn log(&mut self, level: LogLevel, msg: impl Into<String>) {
-        let line = (
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            level,
-            msg.into(),
-        );
+        let at = chrono::Local::now();
+        let msg = msg.into();
+        // 同时落到磁盘：界面上只留最近几百行，用户遇到「扫不到佳明」这类问题
+        // 时能把完整日志发过来 —— 光靠截图看不出扫描到底看到了哪些设备。
+        append_log_file(&at, level, &msg);
+        let line = (at.format("%Y-%m-%d %H:%M:%S").to_string(), level, msg);
         self.logs.push(line);
         let cap = self.cfg.behavior.log_lines();
         if self.logs.len() > cap {
@@ -407,7 +408,6 @@ impl App {
         if self.phase == self.last_phase {
             return;
         }
-        let prev = self.last_phase;
         self.last_phase = self.phase;
         if let Some((marked, at)) = self.stage_mark.take() {
             let spent = at.elapsed();
@@ -456,7 +456,7 @@ impl App {
                                     LogLevel::Warn,
                                     format!(
                                         "扫描到 {} 个蓝牙设备，但没有一个像佳明。\
-                                         请确认手表已开蓝牙且没被手机占用（见下方提示）",
+                                         佳明设备要先进「配对智能手机」界面才会广播（见下方提示）",
                                         devices.len()
                                     ),
                                 );
@@ -466,7 +466,23 @@ impl App {
                                     format!("扫描到 {} 个蓝牙设备（其中 {} 台像佳明）", devices.len(), garmin),
                                 );
                             }
-                            // 选中项失效（设备不在这次结果里）就自动挑一台佳明
+                            // 把每台设备的广播内容都记一条，排查「佳明到底有没有广播」时用。
+                            // 列表里也显示同一份信息，日志只是留个可追溯的记录。
+                            for d in devices.iter() {
+                                self.log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "  广播：{}（{}，{}）",
+                                        d.name,
+                                        d.rssi.map(|r| format!("{r} dBm")).unwrap_or_default(),
+                                        d.detail
+                                    ),
+                                );
+                            }
+                            // 选中项失效（设备不在这次结果里）就自动挑一台佳明。
+                            // 只在真有佳明时才自动选：扫不到佳明却替用户选中一台
+                            // 非佳明设备，点下去只会得到「它不是佳明设备」这句错，
+                            // 反而让人以为软件有问题。
                             let still_there = self
                                 .selected
                                 .as_ref()
@@ -475,8 +491,7 @@ impl App {
                                 self.selected = devices
                                     .iter()
                                     .find(|d| d.is_garmin)
-                                    .map(|d| d.id.clone())
-                                    .or_else(|| devices.first().map(|d| d.id.clone()));
+                                    .map(|d| d.id.clone());
                                 if let Some(id) = &self.selected {
                                     if let Some(d) = devices.iter().find(|d| &d.id == id) {
                                         self.history.select(&d.id, &d.name);
@@ -1098,6 +1113,64 @@ impl eframe::App for App {
 
         let p = self.palette();
 
+        // ---------- 顶部栏：设置 / 关于放右上角 ----------
+        // 用户明确要回老习惯（跟 racewong 一样），不因为「破坏 macOS 的留白」
+        // 就把入口藏到底部状态栏。页内不再重复写应用名，只有右侧两个按钮。
+        egui::TopBottomPanel::top("header")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(p.header)
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // right_to_left：先 add 的排最右 —— 「设置」在最右上角
+                    let (label, active) = if self.tab == Tab::Settings {
+                        (t!("返回", "Back"), true)
+                    } else {
+                        (t!("设置", "Settings"), false)
+                    };
+                    if style::tab_button_sized(ui, &p, active, label, egui::vec2(48.0, 20.0)).clicked() {
+                        if self.tab == Tab::Settings {
+                            self.request_close_settings();
+                        } else {
+                            self.open_settings();
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if style::tab_button_sized(
+                        ui,
+                        &p,
+                        self.about_open,
+                        t!("关于", "About"),
+                        egui::vec2(48.0, 20.0),
+                    )
+                    .clicked()
+                    {
+                        self.about_open = true;
+                    }
+                    // 可更新提示挂在左边，不占右侧位置
+                    if let Some(ver) = &self.update_available {
+                        ui.add_space(14.0);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("● 可更新 {ver}"))
+                                    .size(12.0)
+                                    .color(p.accent),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if resp
+                            .on_hover_text(t!("点这里打开下载页", "click to open the download page"))
+                            .clicked()
+                        {
+                            self.open_release_page(ui.ctx());
+                        }
+                    }
+                });
+            });
+
         // ---------- 底部状态栏 ----------
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(30.0)
@@ -1145,8 +1218,8 @@ impl eframe::App for App {
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
                         // right_to_left：先 add 的排最右。
-                        // racewong 的状态栏是「待重传 … 日志」，日志钉在最右下角，
-                        // 所以它必须第一个画；设置 / 关于往后放，别把日志顶到中间去。
+                        // 跟 racewong 一样，状态栏只留「待重传 … 日志」两个，
+                        // 日志钉在最右下角；设置 / 关于已经挪回顶部栏右上角。
                         if self.tab == Tab::Sync {
                             if style::tab_button_sized(
                                 ui,
@@ -1181,50 +1254,6 @@ impl eframe::App for App {
                                 .clicked()
                         {
                             self.start_replay();
-                        }
-                        ui.add_space(12.0);
-                        // 设置 / 返回：原来顶部栏的齿轮，现在挪到底部状态栏
-                        let (label, active) = if self.tab == Tab::Settings {
-                            (t!("返回", "Back"), true)
-                        } else {
-                            (t!("设置", "Settings"), false)
-                        };
-                        if style::tab_button_sized(ui, &p, active, label, egui::vec2(48.0, 20.0)).clicked() {
-                            if self.tab == Tab::Settings {
-                                self.request_close_settings();
-                            } else {
-                                self.open_settings();
-                            }
-                        }
-                        ui.add_space(8.0);
-                        if style::tab_button_sized(
-                            ui,
-                            &p,
-                            self.about_open,
-                            t!("关于", "About"),
-                            egui::vec2(48.0, 20.0),
-                        )
-                        .clicked()
-                        {
-                            self.about_open = true;
-                        }
-                        // 最左：启动检查更新发现新版时挂一个可点提示。
-                        // 用户连续两轮拿着旧界面来反馈，就是因为升级了也没提示。
-                        if let Some(ver) = &self.update_available {
-                            let label = format!("● 可更新 {ver}");
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(label).size(12.0).color(p.accent),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            if resp
-                                .on_hover_text(t!("点这里打开下载页", "click to open the download page"))
-                                .clicked()
-                            {
-                                self.open_release_page(ui.ctx());
-                            }
-                            ui.add_space(12.0);
                         }
                     },
                 );
@@ -1505,12 +1534,14 @@ impl App {
                         ),
                     );
                 } else {
+                    // 这条提示要写清楚「设备得先进入配对界面才广播」，
+                    // 不然用户只会反复点扫描，以为软件坏了。
                     style::hint(
                         ui,
                         p,
                         t!(
-                            "还没选设备：点上面的「扫描设备」，在列表里选一台佳明手表",
-                            "No device selected yet: press Scan and pick a Garmin watch"
+                            "还没选设备：先把佳明设备切到「配对智能手机」界面（它会开始广播），再点上面的「扫描设备」",
+                            "No device selected: put the Garmin into pairing mode first, then press Scan"
                         ),
                     );
                 }
@@ -1806,23 +1837,7 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for r in self.history.records() {
-                            ui.horizontal(|ui| {
-                                let color = if r.ok { p.success } else { p.error };
-                                style::status_icon(ui, color, r.ok);
-                                ui.label(
-                                    egui::RichText::new(r.time_label())
-                                        .font(egui::FontId::monospace(11.5))
-                                        .color(p.muted),
-                                );
-                                ui.label(egui::RichText::new(&r.name).strong().color(p.text));
-                                ui.label(
-                                    egui::RichText::new(format!("{} 个文件 / {} 条消息", r.files, r.messages))
-                                        .color(p.muted),
-                                );
-                                if !r.detail.is_empty() {
-                                    ui.colored_label(p.error, &r.detail);
-                                }
-                            });
+                            history_row(ui, p, r);
                         }
                     });
             }
@@ -2141,7 +2156,9 @@ impl App {
 
         ui.add_space(14.0);
         // ---------- 保存 ----------
-        ui.horizontal(|ui| {
+        // 保存类按钮统一贴最右（用户要求，跟 racewong 一致）：right_to_left 布局里
+        // 先 add 的排最右，所以顺序是「保存 → 放弃 → 恢复默认 → 左侧提示」。
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(style::primary_button(p, t!("保存配置", "Save")))
                 .clicked()
@@ -2169,11 +2186,10 @@ impl App {
                 self.cfg.gui.theme = theme;
                 self.log(LogLevel::Warn, "已恢复默认配置（点「保存配置」才落盘）");
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.cfg != self.snapshot {
-                    ui.colored_label(p.warn, t!("有未保存的修改", "unsaved changes"));
-                }
-            });
+            if self.cfg != self.snapshot {
+                ui.add_space(14.0);
+                ui.colored_label(p.warn, t!("有未保存的修改", "unsaved changes"));
+            }
         });
     }
 
@@ -2551,7 +2567,7 @@ fn device_row(
         x += w + 10.0;
     }
 
-    // 第一行：设备名（加粗）；第二行：设备标识（小号灰字，超长截断）
+    // 第一行：设备名（加粗）；第二行：广播内容摘要（小号灰字，超长截断）
     let name = if d.name.is_empty() { "(未广播名称)" } else { &d.name };
     painter.text(
         egui::pos2(x, rect.center().y - 7.0),
@@ -2560,10 +2576,12 @@ fn device_row(
         font.clone(),
         p.text,
     );
+    // 广播内容比 UUID 有用：排查「佳明扫不到」时，看这里就知道设备发的是什么
+    let second = if d.detail.is_empty() { &d.id } else { &d.detail };
     painter.text(
         egui::pos2(x, rect.center().y + 8.0),
         egui::Align2::LEFT_CENTER,
-        ellipsize(ui, &d.id, (rect.max.x - x - 190.0).max(40.0), &small),
+        ellipsize(ui, second, (rect.max.x - x - 190.0).max(40.0), &small),
         small.clone(),
         p.muted,
     );
@@ -2631,6 +2649,77 @@ fn about_row(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
     });
 }
 
+/// 把一条日志追加到磁盘上的 `app.log`（内容跟日志抽屉一致）。
+///
+/// 抽屉只留最近几百行、关掉就没了；排查「附近明明有佳明却扫不到」这类问题时，
+/// 需要完整日志才能看出扫描阶段到底枚举到了哪些设备。
+fn append_log_file(at: &chrono::DateTime<chrono::Local>, level: LogLevel, msg: &str) {
+    use std::io::Write as _;
+    let path = crate::config::project_dir().join("app.log");
+    // 长到 4MB 就整份重来：日志是拿来排查的，不是审计记录，够用就行
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 4 * 1024 * 1024 {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+    let tag = match level {
+        LogLevel::Info => "INFO ",
+        LogLevel::Success => " OK  ",
+        LogLevel::Warn => "WARN ",
+        LogLevel::Error => "ERROR",
+    };
+    // 错误信息里常带换行，压成一行，一行一条才好 grep
+    let flat = msg.replace('\n', " ⏎ ");
+    let line = format!("{} {tag} {flat}\n", at.format("%Y-%m-%d %H:%M:%S"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 一条连接记录。
+///
+/// 左右两段各自限宽、超长补省略号：横向布局不换行，任何一段文字没被限住都会
+/// 把整行顶出卡片右内边距——之前记录行一路贴到窗口右边、末尾被硬切（用户原话
+/// 「右侧没收边」）就是这儿。名字吃掉多余宽度，右侧计数固定贴右对齐。
+fn history_row(ui: &mut egui::Ui, p: &Palette, r: &ConnectionRecord) {
+    let mono = egui::FontId::monospace(11.5);
+    let body = egui::FontId::proportional(12.0);
+    let time = r.time_label();
+    let counts = format!("{} 个文件 / {} 条消息", r.files, r.messages);
+
+    // 图标 + 时间 + 右侧计数各自实测宽度，剩下的才归设备名；
+    // 名字再短也不能被压没，所以给个下限。
+    let time_w = style::text_width(ui, &time, mono.size) + 10.0;
+    let counts_w = style::text_width(ui, &counts, body.size) + 10.0;
+    let name_max = (ui.available_width() - 18.0 - time_w - counts_w - 88.0).max(70.0);
+
+    ui.horizontal(|ui| {
+        let color = if r.ok { p.success } else { p.error };
+        style::status_icon(ui, color, r.ok);
+        ui.label(egui::RichText::new(&time).font(mono).color(p.muted));
+        ui.label(
+            egui::RichText::new(ellipsize(ui, &r.name, name_max, &body))
+                .strong()
+                .color(p.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(&counts).color(p.muted));
+            if !r.detail.is_empty() {
+                // 原因放计数左边，同样按剩余宽度截断，悬停看全文
+                let remain = (ui.available_width() - 8.0).max(30.0);
+                ui.label(
+                    egui::RichText::new(ellipsize(ui, &r.detail, remain, &body)).color(p.error),
+                )
+                .on_hover_text(&r.detail);
+            }
+        });
+    });
+}
+
 /// 超出宽度就截断补省略号（界面里设备名 / 标识可能很长）。
 fn ellipsize(ui: &egui::Ui, text: &str, max_w: f32, font: &egui::FontId) -> String {
     if style::text_width(ui, text, font.size) <= max_w {
@@ -2657,6 +2746,7 @@ mod tests {
             name: name.to_string(),
             rssi: Some(-50),
             is_garmin,
+            detail: String::new(),
         }
     }
 
