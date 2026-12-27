@@ -1113,9 +1113,9 @@ impl eframe::App for App {
 
         let p = self.palette();
 
-        // ---------- 顶部栏：设置 / 关于放右上角 ----------
-        // 用户明确要回老习惯（跟 racewong 一样），不因为「破坏 macOS 的留白」
-        // 就把入口藏到底部状态栏。页内不再重复写应用名，只有右侧两个按钮。
+        // ---------- 顶部栏：右上角两个图标按钮 ----------
+        // 跟 racewong 一样只画图标不写文字（齿轮=设置、i=关于），
+        // 文字按钮占的宽度是图标的两三倍，压在右上角显得很吵。
         egui::TopBottomPanel::top("header")
             .exact_height(34.0)
             .frame(
@@ -1124,35 +1124,16 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ctx, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // right_to_left：先 add 的排最右 —— 「设置」在最右上角
-                    let (label, active) = if self.tab == Tab::Settings {
-                        (t!("返回", "Back"), true)
-                    } else {
-                        (t!("设置", "Settings"), false)
-                    };
-                    if style::tab_button_sized(ui, &p, active, label, egui::vec2(48.0, 20.0)).clicked() {
-                        if self.tab == Tab::Settings {
+                ui.horizontal(|ui| {
+                    // 设置页左上角给「返回」；同步页左上角让给「可更新」提示
+                    if self.tab == Tab::Settings {
+                        if style::back_button(ui, &p)
+                            .on_hover_text(t!("返回同步页", "Back to sync"))
+                            .clicked()
+                        {
                             self.request_close_settings();
-                        } else {
-                            self.open_settings();
                         }
-                    }
-                    ui.add_space(8.0);
-                    if style::tab_button_sized(
-                        ui,
-                        &p,
-                        self.about_open,
-                        t!("关于", "About"),
-                        egui::vec2(48.0, 20.0),
-                    )
-                    .clicked()
-                    {
-                        self.about_open = true;
-                    }
-                    // 可更新提示挂在左边，不占右侧位置
-                    if let Some(ver) = &self.update_available {
-                        ui.add_space(14.0);
+                    } else if let Some(ver) = &self.update_available {
                         let resp = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(format!("● 可更新 {ver}"))
@@ -1168,6 +1149,24 @@ impl eframe::App for App {
                             self.open_release_page(ui.ctx());
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // right_to_left：先 add 的排最右（跟 racewong 顺序一致）
+                        if style::info_button(ui, &p)
+                            .on_hover_text(t!("关于", "About"))
+                            .clicked()
+                        {
+                            self.about_open = true;
+                        }
+                        if self.tab != Tab::Settings {
+                            ui.add_space(2.0);
+                            if style::gear_button(ui, &p)
+                                .on_hover_text(t!("设置", "Settings"))
+                                .clicked()
+                            {
+                                self.open_settings();
+                            }
+                        }
+                    });
                 });
             });
 
@@ -2164,6 +2163,12 @@ impl App {
                 .clicked()
             {
                 self.save_config();
+                // 保存成功就自动回主页面（用户要求）：save_config 成功时会把
+                // snapshot 同步成当前配置，所以「相等」就是「落盘成功了」。
+                // 失败就留在设置页，好让人看见报错。
+                if self.cfg == self.snapshot {
+                    self.tab = Tab::Sync;
+                }
             }
             ui.add_space(8.0);
             if ui
