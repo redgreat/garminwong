@@ -124,6 +124,10 @@ pub fn garmin_uuid(short: u16) -> uuid::Uuid {
     uuid::Uuid::parse_str(&format!("6a4e{short:04x}-667b-11e3-949a-0800200c9a66")).unwrap()
 }
 
+/// 蓝牙卡住/没权限时给用户看的排查提示（扫描与连接共用）。
+pub const BLUETOOTH_HELP: &str =
+    "蓝牙没有响应。请在「系统设置 → 隐私与安全性 → 蓝牙」里允许 GarminWong 使用蓝牙，然后重试";
+
 /// RX 特征候选 `0x2810..=0x2814`，TX = RX + 0x10（写特征）。
 pub const RX_SHORT_RANGE: std::ops::RangeInclusive<u16> = 0x2810..=0x2814;
 pub const TX_OFFSET: u16 = 0x10;
@@ -167,10 +171,7 @@ pub mod real {
         };
         match tokio::time::timeout(Duration::from_secs(10), fut).await {
             Ok(res) => res,
-            Err(_) => Err(
-                "蓝牙初始化超时：请在「系统设置 → 隐私与安全性 → 蓝牙」里允许 GarminWong 使用蓝牙，然后重试"
-                    .to_string(),
-            ),
+            Err(_) => Err(BLUETOOTH_HELP.to_string()),
         }
     }
 
@@ -234,7 +235,17 @@ pub mod real {
     ///
     /// 扫描期间每 400ms 取一次快照并累积：macOS 上广播是分几次回调到达的
     /// （名字、服务 UUID、manufacturer data 各来一次），只在最后取一次快照会漏。
+    ///
+    /// 外层再套一个兜底超时：蓝牙栈初始化 / 启动扫描万一卡住，也不能让界面一直转圈。
     pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, String> {
+        let budget = duration + Duration::from_secs(15);
+        match tokio::time::timeout(budget, scan_inner(duration)).await {
+            Ok(res) => res,
+            Err(_) => Err(BLUETOOTH_HELP.to_string()),
+        }
+    }
+
+    async fn scan_inner(duration: Duration) -> Result<Vec<ScannedDevice>, String> {
         let adapter = manager_adapter().await?;
         adapter
             .start_scan(ScanFilter::default())
@@ -346,14 +357,27 @@ pub mod real {
             );
         };
 
-        peripheral
-            .connect()
-            .await
-            .map_err(|e| format!("连接 {name} 失败: {e}"))?;
-        peripheral
-            .discover_services()
-            .await
-            .map_err(|e| format!("发现 GATT 服务失败: {e}"))?;
+        // 连接 + 服务发现套一个超时：设备半死不活时不能让用户一直等着
+        let connected = tokio::time::timeout(Duration::from_secs(25), async {
+            peripheral
+                .connect()
+                .await
+                .map_err(|e| format!("连接 {name} 失败: {e}"))?;
+            peripheral
+                .discover_services()
+                .await
+                .map_err(|e| format!("发现 GATT 服务失败: {e}"))?;
+            Ok::<(), String>(())
+        })
+        .await;
+        match connected {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = peripheral.disconnect().await;
+                return Err(format!("连接 {name} 超时：设备可能正被手机占用，或离得太远"));
+            }
+        }
         let chars = peripheral
             .characteristics();
 
