@@ -132,9 +132,19 @@ release_notes() {
 
 ## 安装说明
 
-**macOS (Apple Silicon)**：下载 `garminwong-*-macos-aarch64.dmg`，打开后把「GarminWong 同步」拖进「应用程序」。
-未做 Apple 公证，首次启动请在「系统设置 → 隐私与安全性」里点「仍要打开」，或在终端执行
-`xattr -dr com.apple.quarantine "/Applications/GarminWong 同步.app"`。
+**macOS (Apple Silicon)**：推荐直接双击 `garminwong-*-macos-aarch64.pkg` 安装（安装器写入的 app 不带隔离属性，装完即可打开）。
+也可以下载 `.dmg`：把「GarminWong 同步」拖进「应用程序」后**右键 → 打开**，或在
+「系统设置 → 隐私与安全性」点「仍要打开」（未做 Apple 公证，首次需手动放行一次）。
+
+如果一定要用命令清除隔离属性，请把 app 放在用户目录（`/Applications` 受 macOS「应用管理」保护，
+`xattr` 会报 `Operation not permitted`）：
+
+```
+mkdir -p ~/Applications
+cp -R "/Volumes/GarminWong 同步 0.1.0/GarminWong 同步.app" ~/Applications/
+xattr -dr com.apple.quarantine ~/Applications/"GarminWong 同步.app"
+open ~/Applications/"GarminWong 同步.app"
+```
 
 **Windows**：解压 zip 后运行 `garminwong.exe`（无参数启动图形界面，`garminwong help` 查看命令）。
 

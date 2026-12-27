@@ -52,8 +52,15 @@ pwsh -NoProfile -File script/release.ps1 -BuildOnly -OutDir dist
   `.github/workflows/ci.yml` 在 push / PR 上跑 `cargo test`。
 - 产物：`garminwong-<ver>-macos-aarch64.dmg` / `.pkg`、`garminwong-<ver>-windows-x86_64.zip`、
   `garminwong-<ver>-linux-x86_64.tar.gz`（以及 `.deb`）。
-- macOS 包是 **ad-hoc 签名、未公证**：首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」，
-  或执行 `xattr -dr com.apple.quarantine "/Applications/GarminWong 同步.app"`。
+- macOS 包是 **ad-hoc 签名、未公证**，首次打开需要手动放行一次。按下面的顺序选一种（**不要**在 `/Applications` 里用 `xattr`，见下）：
+  1. **直接双击 `.pkg` 安装**（推荐）：安装器写入 `/Applications` 的 app 不带隔离属性，装完即可打开。
+  2. **dmg + 用户目录**：把 app 拖到 `~/Applications`（没有就新建），然后
+     `xattr -dr com.apple.quarantine ~/Applications/"GarminWong 同步.app"`，再双击打开。
+  3. **dmg + /Applications**：拖进去后**右键 → 打开**（或双击后在「系统设置 → 隐私与安全性」点「仍要打开」），只需一次。
+
+  > 为什么 `xattr -dr com.apple.quarantine "/Applications/xxx.app"` 会报 `Operation not permitted`：
+  > macOS 的 **应用管理（App Management）** 保护阻止终端修改 `/Applications` 下已签名 app 的扩展属性，
+  > 加 `sudo` 也常常被拦。给终端授予「应用管理 / 完全磁盘访问权限」后才能改；用户目录下没有这个限制。
 - 应用图标由 `app/assets/make_icon.py` 生成（纯标准库，无第三方依赖）：
   `icon.png`（1024 主图）、`icon256.png`（窗口/托盘）、`icon.ico`（Windows）。
   改完设计后重新执行 `python3 app/assets/make_icon.py` 即可。
