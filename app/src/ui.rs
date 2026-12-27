@@ -176,11 +176,14 @@ struct App {
     about_icon: Option<egui::TextureHandle>,
     update_busy: bool,
     update_result: Option<(String, LogLevel)>,
+    /// 启动检查更新时发现的新版本号。有值就在状态栏最左边挂一个可点提示，
+    /// 不然用户会一直用旧版还不自知（连续两轮反馈都是旧界面就是这个坑）。
+    update_available: Option<String>,
     update_url: Option<String>,
     auto_update_checked: bool,
 
     testing: bool,
-    /// MQTT 测试结果（连接正常 / 失败原因），显示在发布通道卡里
+    /// MQTT 测试结果（连接正常 / 失败原因），显示在设置页的 MQTT 卡里
     mqtt_test: Option<(String, LogLevel)>,
     /// 下次定时同步的时刻；None 表示还没排上
     next_sync_at: Option<Instant>,
@@ -301,6 +304,7 @@ impl App {
             about_icon: None,
             update_busy: false,
             update_result: None,
+            update_available: None,
             update_url: None,
             auto_update_checked: false,
             testing: false,
@@ -541,6 +545,7 @@ impl App {
                     self.update_busy = false;
                     match res {
                         Ok(Some(info)) => {
+                            self.update_available = Some(info.version.clone());
                             self.update_result = Some((
                                 format!("发现新版本 {}（当前 {}）", info.version, env!("CARGO_PKG_VERSION")),
                                 LogLevel::Info,
@@ -548,11 +553,13 @@ impl App {
                             self.update_url = Some(info.url);
                         }
                         Ok(None) => {
+                            self.update_available = None;
                             self.update_result =
                                 Some((format!("已经是最新版本 {}", env!("CARGO_PKG_VERSION")), LogLevel::Success));
                             self.update_url = None;
                         }
                         Err(e) => {
+                            self.update_available = None;
                             self.update_result = Some((format!("检查更新失败：{e}"), LogLevel::Warn));
                             self.update_url = None;
                         }
@@ -1200,6 +1207,24 @@ impl eframe::App for App {
                         .clicked()
                         {
                             self.about_open = true;
+                        }
+                        // 最左：启动检查更新发现新版时挂一个可点提示。
+                        // 用户连续两轮拿着旧界面来反馈，就是因为升级了也没提示。
+                        if let Some(ver) = &self.update_available {
+                            let label = format!("● 可更新 {ver}");
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label).size(12.0).color(p.accent),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if resp
+                                .on_hover_text(t!("点这里打开下载页", "click to open the download page"))
+                                .clicked()
+                            {
+                                self.open_release_page(ui.ctx());
+                            }
+                            ui.add_space(12.0);
                         }
                     },
                 );
