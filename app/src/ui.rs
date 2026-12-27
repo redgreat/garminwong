@@ -331,10 +331,21 @@ impl App {
                     match res {
                         Ok(devices) => {
                             let garmin = devices.iter().filter(|d| d.is_garmin).count();
-                            self.log(
-                                LogLevel::Info,
-                                format!("扫描到 {} 个蓝牙设备（其中 {} 台像佳明）", devices.len(), garmin),
-                            );
+                            if garmin == 0 {
+                                self.log(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "扫描到 {} 个蓝牙设备，但没有一个像佳明。\
+                                         请确认手表已开蓝牙且没被手机占用（见下方提示）",
+                                        devices.len()
+                                    ),
+                                );
+                            } else {
+                                self.log(
+                                    LogLevel::Info,
+                                    format!("扫描到 {} 个蓝牙设备（其中 {} 台像佳明）", devices.len(), garmin),
+                                );
+                            }
                             // 选中项失效（设备不在这次结果里）就自动挑一台佳明
                             let still_there = self
                                 .selected
@@ -713,8 +724,8 @@ impl App {
         self.scanning = true;
         self.phase = Phase::Scanning;
         self.status_text = "正在扫描附近的蓝牙设备…".to_string();
-        self.log(LogLevel::Info, "开始扫描蓝牙设备（约 8 秒）");
         let secs = self.cfg.source.ble_scan_secs.clamp(3, 60);
+        self.log(LogLevel::Info, format!("开始扫描蓝牙设备（约 {secs} 秒）"));
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             let res = ble::scan(Duration::from_secs(secs)).await;
@@ -1325,6 +1336,28 @@ impl App {
                             self.log(LogLevel::Info, format!("已选中设备 {name}"));
                         }
                     });
+                // 一台佳明都没认出来时，给出可操作的排查步骤
+                if !self.devices.iter().any(|d| d.is_garmin) {
+                    ui.add_space(8.0);
+                    style::hint(
+                        ui,
+                        p,
+                        t!(
+                            "没认出佳明设备？按这几步来：\n\
+                             1. 手表/手持机蓝牙要开着，屏幕别灭；\n\
+                             2. 手机上退出 Garmin Connect（或先关手机蓝牙）——\
+                             设备同一时间只能连一个主机，被手机占着就不会对外广播；\n\
+                             3. eTrex 这类手持机要在「设置 → 蓝牙」里打开并设为可被发现；\n\
+                             4. 设备出现在列表里但没有名字时，直接点它选中即可。",
+                            "No Garmin device detected? Try:\n\
+                             1. Turn Bluetooth on and keep the screen awake;\n\
+                             2. Quit Garmin Connect on your phone (or turn phone Bluetooth off) — \
+                             a device can only be connected to one host at a time;\n\
+                             3. On eTrex-style handhelds, enable Bluetooth and discoverable mode in Settings;\n\
+                             4. If a device shows up without a name, just click it to select."
+                        ),
+                    );
+                }
             }
         });
     }
@@ -2247,7 +2280,7 @@ fn device_row(
     }
 
     // 第一行：设备名（加粗）；第二行：设备标识（小号灰字，超长截断）
-    let name = if d.name.is_empty() { "(未命名设备)" } else { &d.name };
+    let name = if d.name.is_empty() { "(未广播名称)" } else { &d.name };
     painter.text(
         egui::pos2(x, rect.center().y - 7.0),
         egui::Align2::LEFT_CENTER,

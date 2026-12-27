@@ -57,14 +57,66 @@ pub struct ScannedDevice {
     pub is_garmin: bool,
 }
 
-/// 判定广播名是否像佳明手表（参考 garmin-ble 的名字提示表）。
+/// 判定广播名是否像佳明设备（参考 garmin-ble 的名字提示表）。
 pub fn looks_like_garmin(name: &str) -> bool {
     const HINTS: &[&str] = &[
         "garmin", "fenix", "forerunner", "venu", "vivo", "instinct", "epix", "enduro",
-        "tactix", "quatix", "marq", "descent", "approach", "lily",
+        "tactix", "quatix", "marq", "descent", "approach", "lily", "etrex", "e-trex",
+        "gpsmap", "inreach", "montana", "oregon", "colorado", "edge", "smart",
     ];
     let lower = name.to_lowercase();
     HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// 佳明在蓝牙 SIG 注册的 company id（manufacturer data 的第一个字段）。
+pub const GARMIN_COMPANY_ID: u16 = 0x000d;
+
+/// 广播里的服务 UUID 是否落在佳明私有段 `6A4E{xxxx}-667B-11E3-949A-0800200C9A66`。
+fn uuid_is_garmin(uuid: &uuid::Uuid) -> bool {
+    let s = uuid.to_string().to_lowercase();
+    s.starts_with("6a4e") && s.ends_with("-667b-11e3-949a-0800200c9a66")
+}
+
+/// 从广播属性判断是不是佳明设备：名字、服务 UUID、manufacturer data 任一命中即可。
+///
+/// 有些佳明设备（尤其 eTrex 这类手持机）广播里不带 local name，只带私有服务 UUID，
+/// 只看名字会整个漏掉，所以三处都要看。
+pub fn is_garmin_adv(
+    name: &str,
+    services: &[uuid::Uuid],
+    manufacturer: &std::collections::HashMap<u16, Vec<u8>>,
+) -> bool {
+    looks_like_garmin(name)
+        || services.iter().any(uuid_is_garmin)
+        || manufacturer.contains_key(&GARMIN_COMPANY_ID)
+}
+
+/// 一份广播快照里能读到的信号（`properties()` 为 None 时全是空的）。
+#[derive(Default)]
+struct AdvSignals {
+    name: String,
+    rssi: Option<i16>,
+    services: Vec<uuid::Uuid>,
+    manufacturer: std::collections::HashMap<u16, Vec<u8>>,
+}
+
+impl AdvSignals {
+    fn is_garmin(&self) -> bool {
+        is_garmin_adv(&self.name, &self.services, &self.manufacturer)
+    }
+
+    /// 连名字和广播特征都没有，纯噪音，直接丢。
+    fn useless(&self) -> bool {
+        self.name.is_empty() && self.services.is_empty() && self.manufacturer.is_empty()
+    }
+
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            "(未广播名称)".to_string()
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 /// Garmin 私有 GATT 服务基址：`6A4E{xxxx}-667B-11E3-949A-0800200C9A66`。
@@ -96,56 +148,113 @@ pub mod real {
     use btleplug::platform::{Adapter, Manager, Peripheral};
     use futures_util::StreamExt;
 
+    /// 蓝牙栈初始化（Manager → Adapter）。
+    ///
+    /// macOS 上如果蓝牙权限还没决定（首次启动的授权弹窗没点），CoreBluetooth 的
+    /// 状态回调永远不会来，`Adapter::new()` 会一直挂着 —— 界面就卡在“扫描中”不动。
+    /// 所以这里加超时，把“没权限”变成一句能看懂的错误。
     pub async fn manager_adapter() -> Result<Adapter, String> {
-        let manager = Manager::new().await.map_err(|e| format!("蓝牙不可用: {e}"))?;
-        let adapters = manager
-            .adapters()
-            .await
-            .map_err(|e| format!("获取蓝牙适配器失败: {e}"))?;
-        adapters
-            .into_iter()
-            .next()
-            .ok_or_else(|| "没有找到蓝牙适配器".to_string())
+        let fut = async {
+            let manager = Manager::new().await.map_err(|e| format!("蓝牙不可用: {e}"))?;
+            let adapters = manager
+                .adapters()
+                .await
+                .map_err(|e| format!("获取蓝牙适配器失败: {e}"))?;
+            adapters
+                .into_iter()
+                .next()
+                .ok_or_else(|| "没有找到蓝牙适配器".to_string())
+        };
+        match tokio::time::timeout(Duration::from_secs(10), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(
+                "蓝牙初始化超时：请在「系统设置 → 隐私与安全性 → 蓝牙」里允许 GarminWong 使用蓝牙，然后重试"
+                    .to_string(),
+            ),
+        }
     }
 
-    async fn collect(adapter: &Adapter) -> Vec<ScannedDevice> {
+    /// 读一次 `adapter.peripherals()` 的快照（不排序，交给调用方合并）。
+    async fn snapshot(adapter: &Adapter) -> Vec<ScannedDevice> {
         let mut out = Vec::new();
         let Ok(peripherals) = adapter.peripherals().await else {
             return out;
         };
         for p in peripherals {
             let props = p.properties().await.ok().flatten();
-            let (name, rssi) = props
-                .as_ref()
-                .map(|pr| (pr.local_name.clone().unwrap_or_default(), pr.rssi))
-                .unwrap_or_default();
+            let sig = match props.as_ref() {
+                Some(pr) => AdvSignals {
+                    name: pr.local_name.clone().unwrap_or_default(),
+                    rssi: pr.rssi,
+                    services: pr.services.clone(),
+                    manufacturer: pr.manufacturer_data.clone(),
+                },
+                None => AdvSignals::default(),
+            };
+            if sig.useless() {
+                continue;
+            }
             out.push(ScannedDevice {
                 id: p.id().to_string(),
-                is_garmin: looks_like_garmin(&name),
-                name,
-                rssi,
+                is_garmin: sig.is_garmin(),
+                name: sig.label(),
+                rssi: sig.rssi,
             });
         }
-        out.sort_by(|a, b| {
+        out
+    }
+
+    fn sort_devices(devices: &mut [ScannedDevice]) {
+        devices.sort_by(|a, b| {
             b.is_garmin
                 .cmp(&a.is_garmin)
                 .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
         });
-        out.retain(|d| !d.name.is_empty());
-        out
+    }
+
+    /// 把 `src` 合并进 `dst`（按 id），保留更强的 rssi；`src` 里识别成佳明的会覆盖旧结论。
+    fn merge(dst: &mut Vec<ScannedDevice>, src: Vec<ScannedDevice>) {
+        for d in src {
+            match dst.iter_mut().find(|e| e.id == d.id) {
+                Some(e) => {
+                    e.is_garmin |= d.is_garmin;
+                    if d.rssi.unwrap_or(i16::MIN) > e.rssi.unwrap_or(i16::MIN) {
+                        e.rssi = d.rssi;
+                    }
+                    if e.name.starts_with('(') && !d.name.starts_with('(') {
+                        e.name = d.name;
+                    }
+                }
+                None => dst.push(d),
+            }
+        }
     }
 
     /// 扫描 BLE 设备，`duration` 后返回（佳明设备优先）。
+    ///
+    /// 扫描期间每 400ms 取一次快照并累积：macOS 上广播是分几次回调到达的
+    /// （名字、服务 UUID、manufacturer data 各来一次），只在最后取一次快照会漏。
     pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, String> {
         let adapter = manager_adapter().await?;
         adapter
             .start_scan(ScanFilter::default())
             .await
             .map_err(|e| format!("启动扫描失败: {e}"))?;
-        tokio::time::sleep(duration).await;
-        let out = collect(&adapter).await;
+        let mut all: Vec<ScannedDevice> = Vec::new();
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            merge(&mut all, snapshot(&adapter).await);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rest = deadline - now;
+            tokio::time::sleep(rest.min(Duration::from_millis(400))).await;
+        }
+        merge(&mut all, snapshot(&adapter).await);
         let _ = adapter.stop_scan().await;
-        Ok(out)
+        sort_devices(&mut all);
+        Ok(all)
     }
 
     fn name_matches(name: &str, want: Option<&str>) -> bool {
@@ -163,29 +272,55 @@ pub mod real {
     }
 
     /// 按 id / 名字（或默认“像佳明”）找到设备并连接，订阅 RX 通知。
+    ///
+    /// 两轮挑选：第一轮严格按 `filter`（id 或名字）找；找不到就第二轮退化成
+    /// “任意一台像佳明的设备”。这样 `connections.json` 里存的旧 id 失效时
+    /// 不会直接报“未找到设备”，而是自动换一台佳明。
     pub async fn connect(filter: Option<&str>) -> Result<RealBleTransport, String> {
         let adapter = manager_adapter().await?;
         let want = filter.map(|s| s.trim()).filter(|s| !s.is_empty());
-        let mut chosen: Option<(Peripheral, String)> = None;
 
-        let try_pick = |peripherals: Vec<Peripheral>| async {
+        let pick = |peripherals: Vec<Peripheral>, strict: Option<String>| async move {
+            let mut garmin_fallback: Option<(Peripheral, String)> = None;
             for p in peripherals {
                 let id = p.id().to_string();
                 let props = p.properties().await.ok().flatten();
-                let name = props
-                    .as_ref()
-                    .and_then(|pr| pr.local_name.clone())
-                    .unwrap_or_default();
-                let want_id = want.map(|w| w.to_lowercase() == id.to_lowercase()).unwrap_or(false);
-                if want_id || name_matches(&name, want) {
-                    return Some((p, name));
+                let sig = match props.as_ref() {
+                    Some(pr) => AdvSignals {
+                        name: pr.local_name.clone().unwrap_or_default(),
+                        rssi: pr.rssi,
+                        services: pr.services.clone(),
+                        manufacturer: pr.manufacturer_data.clone(),
+                    },
+                    None => AdvSignals::default(),
+                };
+                match strict.as_deref() {
+                    // 指定了 id 就一定是用户从列表里点中的那台，直接连（不要求像佳明）
+                    Some(w) if w.eq_ignore_ascii_case(&id) => return Some((p, sig.name)),
+                    Some(w) if name_matches(&sig.name, Some(w)) => return Some((p, sig.name)),
+                    Some(_) => {}
+                    // 没指定过滤条件：只自动挑像佳明的
+                    None => {
+                        if sig.is_garmin() {
+                            return Some((p, sig.name));
+                        }
+                    }
+                }
+                if sig.is_garmin() && garmin_fallback.is_none() {
+                    garmin_fallback = Some((p, sig.name));
                 }
             }
-            None
+            // 严格轮没命中时，把“像佳明”的那台留作兜底
+            if strict.is_some() {
+                garmin_fallback
+            } else {
+                None
+            }
         };
 
+        let mut chosen: Option<(Peripheral, String)> = None;
         if let Ok(ps) = adapter.peripherals().await {
-            chosen = try_pick(ps).await;
+            chosen = pick(ps, want.map(str::to_string)).await;
         }
         if chosen.is_none() {
             adapter
@@ -196,13 +331,19 @@ pub mod real {
             while tokio::time::Instant::now() < deadline && chosen.is_none() {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if let Ok(ps) = adapter.peripherals().await {
-                    chosen = try_pick(ps).await;
+                    chosen = pick(ps, want.map(str::to_string)).await;
                 }
             }
             let _ = adapter.stop_scan().await;
         }
         let Some((peripheral, name)) = chosen else {
-            return Err("未找到佳明设备（请确认手表已开启蓝牙广播）".to_string());
+            return Err(
+                "扫描期间没有找到可用的佳明设备。请确认：① 设备蓝牙已开、屏幕常亮；\
+                 ② 手机上的 Garmin Connect 已退出（或先关掉手机蓝牙），\
+                 因为手表同一时间只能连一个主机，被手机占着就不会对外广播；\
+                 ③ 在「扫描结果」里手动选中那台设备再重试"
+                    .to_string(),
+            );
         };
 
         peripheral
@@ -1430,6 +1571,47 @@ pub fn mock_device() -> gfdi::MockDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn garmin_names_are_recognised() {
+        for name in [
+            "fenix 7",
+            "Forerunner 265",
+            "Vívosmart 5",
+            "Smart5",
+            "eTrex SOLAR",
+            "Edge 540",
+            "inReach Mini 2",
+            "GARMIN-ABC123",
+        ] {
+            assert!(looks_like_garmin(name), "{name} 应该被判成佳明");
+        }
+        for name in ["RaceBox Mini S 2254300997", "JBL T280TWS X2", "方糖(D5:79)"] {
+            assert!(!looks_like_garmin(name), "{name} 不该被判成佳明");
+        }
+    }
+
+    #[test]
+    fn garmin_service_uuid_is_recognised() {
+        let uuid = garmin_uuid(0x2810);
+        assert!(uuid_is_garmin(&uuid));
+        assert!(!uuid_is_garmin(&uuid::Uuid::parse_str("0000180d-0000-1000-8000-00805f9b34fb").unwrap()));
+    }
+
+    #[test]
+    fn garmin_detected_without_a_name() {
+        // eTrex 这类手持机广播里常常不带 local name，只带私有服务 UUID
+        let services = vec![garmin_uuid(0x2810)];
+        assert!(is_garmin_adv("", &services, &std::collections::HashMap::new()));
+
+        // 只有 manufacturer data（company id 0x000D）也算
+        let mut mfr = std::collections::HashMap::new();
+        mfr.insert(GARMIN_COMPANY_ID, vec![0x01, 0x02, 0x03]);
+        assert!(is_garmin_adv("", &[], &mfr));
+
+        // 三者都没有 → 不是佳明
+        assert!(!is_garmin_adv("", &[], &std::collections::HashMap::new()));
+    }
 
     #[tokio::test]
     async fn handshake_directory_download_mock_device() {

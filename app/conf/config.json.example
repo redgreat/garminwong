@@ -13,7 +13,7 @@
     "ble_name": "",
     "ble_mac": "",
     "ble_archive": true,
-    "ble_scan_secs": 8
+    "ble_scan_secs": 15
   },
   "sync": {
     "chunk_bytes": 5120,

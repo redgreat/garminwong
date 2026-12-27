@@ -113,7 +113,7 @@ impl Default for SourceConfig {
             ble_name: String::new(),
             ble_mac: String::new(),
             ble_archive: true,
-            ble_scan_secs: 8,
+            ble_scan_secs: 15,
         }
     }
 }

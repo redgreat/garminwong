@@ -13,6 +13,8 @@
 - [x] 本地同步状态（`state.json`，按内容 sha256 去重）
 - [x] 图形界面（egui/eframe，版式照 `racewong`）：状态栏、可拖高日志抽屉、深色/浅色主题、关于窗口、检查更新
 - [x] 蓝牙扫描结果列表（佳明优先排序 + RSSI）、点击选中、连接记录落盘（`connections.json`）
+- [x] 佳明设备识别三重判定：广播名关键词 / 私有服务 UUID `6A4E*-667B-11E3-949A-0800200C9A66` / manufacturer data company id `0x000D`
+- [x] 扫描期间每 400ms 累积快照（macOS 上名字、服务 UUID、manufacturer data 分几次回调到达，只取一次会漏）
 - [x] 开机启动（macOS LaunchAgent / Windows Run 键 / Linux autostart）、定时同步、启动后自动同步
 - [x] 托盘（Windows/macOS，关闭窗口收进托盘）
 - [x] MQTT broker 端到端联调（`tests/mini_broker.py` + `tests/e2e_mqtt.py`）
@@ -21,12 +23,15 @@
 > 现在只有「BLE 取数 → MQTT」一条链路。
 
 > 真机 BLE 尚未联调（本机无支持 BLE 的佳明手表）；已用 `MockDevice` 覆盖完整 ML/MLR + GFDI 报文链路。
+> 扫描链路已在 macOS 真机验证（能扫到附近 BLE 设备并正确标注佳明/非佳明）。
 
 ## 界面
 
 - **窗口标题**：只有系统标题栏，标题为 `GarminWong`；页内不再重复一套标题和齿轮按钮。
 - **同步页**：中间大圆钮（开始同步 / 取消，圆环显示下载+发布进度）、三个描边键（扫描设备 / 测试 MQTT / 重传缓存）、
-  扫描结果列表（点一行即选中，佳明设备带徽标）、发布通道摘要、运行结果（结论横幅 + 指标 + 阶段条 + 错误明细）、连接记录。
+  扫描结果列表（点一行即选中，佳明设备带徽标；没有名字的设备显示「(未广播名称)」，直接点选即可）、
+  发布通道摘要、运行结果（结论横幅 + 指标 + 阶段条 + 错误明细）、连接记录。
+  一台佳明都没认出来时，列表下方会展开四条排查步骤（开蓝牙 / 退掉手机上的 Garmin Connect / 手持机设成可被发现 / 无名设备直接点选）。
 - **设置页**：外观（深色 / 浅色）、MQTT、设备（BLE 直连 / 扫描时长 / 归档）、发布（raw / normalized / both）、
   启动与计划（开机启动 / 定时同步 / 启动后自动同步 / 启动时检查更新 / 日志保留行数）、行为；底部保存 / 放弃 / 恢复默认。
   设备不再有名称筛选框，直接在同步页扫描结果里点选。
@@ -111,7 +116,7 @@ Linux `~/.config/GarminWong/config.json`，Windows `%APPDATA%\GarminWong\config.
 - `sync.publish_mode`：`raw`（仅原始 FIT）、`normalized`（仅归一化 JSON）、`both`（默认，两者都发）。
 - `sync.fit_types`：FIT 类型白名单（如 `["FIT_TYPE_4", "FIT_TYPE_49"]`）；留空使用默认集合。
 - `source.ble` 默认 `true`；`source.ble_archive` 默认 `true`（同步完成后给文件打 ARCHIVE 标志 `0x10`）。
-- `source.ble_scan_secs` 默认 8（扫描时长，3~60 秒）。
+- `source.ble_scan_secs` 默认 15（扫描时长，3~60 秒）。佳明设备被手机占用时不广播，扫不到先把手机上的 Garmin Connect 退掉。
 - `gui.close_to_tray` 默认 `true`；关闭窗口收进托盘，通过托盘菜单「退出」或「显示主窗口」控制。
 - `gui.theme`：`dark`（默认）/ `light`。
 
