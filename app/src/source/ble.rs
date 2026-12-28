@@ -399,9 +399,17 @@ pub mod real {
     /// 两轮挑选：第一轮严格按 `filter`（id 或名字）找；找不到就第二轮退化成
     /// “任意一台像佳明的设备”。这样 `connections.json` 里存的旧 id 失效时
     /// 不会直接报“未找到设备”，而是自动换一台佳明。
-    pub async fn connect(filter: Option<&str>) -> Result<RealBleTransport, String> {
+    pub async fn connect(
+        filter: Option<&str>,
+        events: Option<&EventSink>,
+    ) -> Result<RealBleTransport, String> {
         let adapter = manager_adapter().await?;
         let want = filter.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let say = |text: &str| {
+            if let Some(sink) = events {
+                emit_event(sink, BleEvent::Notice { text: text.to_string() });
+            }
+        };
 
         let pick = |peripherals: Vec<Peripheral>, strict: Option<String>| async move {
             let mut garmin_fallback: Option<(Peripheral, String)> = None;
@@ -519,7 +527,17 @@ pub mod real {
         };
         let tx_uuid = garmin_uuid(rx_short + TX_OFFSET);
         let tx_char = chars.iter().find(|c| c.uuid == tx_uuid).cloned();
-        let subscribed = within(10, &format!("订阅 {name} 的通知 "), async {
+        // 订阅 RX 通知是**唯一**会触发 LE 配对的动作：这个特征要求加密，
+        // CoreBluetooth 收到 setNotifyValue 才会去配对，macOS 这时才弹配对窗口。
+        // 所以「订阅超时」几乎总等于「配对没完成」，而不是「设备不响应」。
+        //
+        // 超时给到 60 秒：用户得看一眼手表上的 6 位配对码、在 Mac 的弹窗里确认，
+        // 原来那个 10 秒根本不够 —— 表现为「设备显示配对码，app 一直转圈然后报超时」。
+        say(&format!(
+            "{name}：请在 Mac 弹出的配对窗口里输入手表上显示的 6 位配对码并确认\
+             （第一次连接必须配对一次，之后就不用了）"
+        ));
+        let subscribed = within(60, &format!("订阅 {name} 的通知 "), async {
             peripheral
                 .subscribe(&rx_char)
                 .await
@@ -528,8 +546,15 @@ pub mod real {
         .await;
         if let Err(e) = subscribed {
             let _ = peripheral.disconnect().await;
-            return Err(e);
+            return Err(format!(
+                "{e}\n\
+                 【这几乎一定是配对没完成】佳明这个特征要求加密，必须先在系统弹出的\
+                 配对窗口里确认手表上的配对码。\n\
+                 · 如果没看到弹窗：把手表退回到「设置 → 手机 → 配对」界面，再点一次同步\n\
+                 · 如果手表提示配对失败：在「系统设置 → 蓝牙」里删掉这台设备，重新配一次"
+            ));
         }
+        say("已订阅通知，正在握手…");
 
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let stream = match within(5, &format!("读取 {name} 的通知流 "), async {
@@ -1330,6 +1355,12 @@ pub struct BleDownloaded {
 /// 同步过程中的事件（界面用它画进度环、阶段条和日志）。
 #[derive(Debug, Clone)]
 pub enum BleEvent {
+    /// 一句需要用户看见的提示（配对指引、诊断信息等）。
+    ///
+    /// 原来 `BleSession::progress()` 那套回调从来没接到界面上，
+    /// 「目录共 N 项」「跳过某个文件」这类关键信息全被丢掉，
+    /// 出问题时只能看到一句「0 个待下载文件」，没法判断是设备没文件还是我们没解析出来。
+    Notice { text: String },
     /// 已连上设备（蓝牙名）
     Connected { name: String },
     /// 目录拉取完成
@@ -1445,6 +1476,11 @@ impl BleSession {
         if let Some(cb) = self.on_progress.as_mut() {
             cb(msg);
         }
+        // 同时走结构化事件：界面上 `on_progress` 一直没接线，
+        // 「目录共 N 项」这类信息以前是直接丢掉的，排查时等于瞎子。
+        self.emit(BleEvent::Notice {
+            text: msg.to_string(),
+        });
     }
 
     fn emit(&self, event: BleEvent) {
@@ -1543,7 +1579,7 @@ impl BleSession {
             .wait_response(timeout, |r| matches!(r, Response::Download(_)))
             .await
             .ok_or_else(|| "等待目录下载响应超时".to_string())?;
-        let max_file_size = match resp {
+        let (max_file_size, status) = match resp {
             Response::Download(Ok(d)) => {
                 if let Some(cur) = self.link.current_file_mut() {
                     cur.expected_size = d.max_file_size as usize;
@@ -1551,18 +1587,94 @@ impl BleSession {
                 if let Some(rx) = self.link.file_rx.as_mut() {
                     rx.file_size = d.max_file_size as usize;
                 }
-                d.max_file_size as usize
+                (d.max_file_size as usize, d.status)
             }
             Response::Download(Err(e)) => return Err(e),
-            _ => 0,
+            _ => (0, 0),
         };
+        self.progress(&format!(
+            "目录下载响应：status={status} · 设备报告的目录大小 = {max_file_size} 字节"
+        ));
         if max_file_size == 0 {
-            return Ok(Vec::new());
+            // 不能直接当成「没有文件」。Forerunner 955 这类设备在 5002 里
+            // 不填 max_file_size，但目录数据照样发过来 ——
+            // 原来这里 return Ok(vec![])，界面就报「没有新文件需要同步」，
+            // 是个**假成功**：用户以为同步完了，其实一个文件都没读到。
+            self.progress(
+                "设备没报告目录大小（Forerunner 系列常见），仍尝试读取目录；\
+                 如果最终是 0 项，说明目录解析没成功，不是设备上没文件",
+            );
+            return self.read_directory_without_size(timeout).await;
         }
         let data = self.link.wait_download(timeout).await?;
         let entries = gfdi::parse_directory(&data);
+        self.progress(&format!(
+            "目录原始数据 {} 字节，解析出 {} 项",
+            data.len(),
+            entries.len()
+        ));
         self.directory = entries.clone();
         Ok(entries)
+    }
+
+    /// `max_file_size` 未知时的兜底：靠「一段时间没有新数据」判断目录传完了。
+    ///
+    /// `FileReceiver` / `CompressedReceiver` 的 `complete()` 都要求 `file_size > 0`，
+    /// 大小未知时永远不会满足 —— 只能自己盯着「不再有新块到达」。
+    /// 空闲 1.5 秒就收工，把已经收到的部分当结果（解析出几项就是几项）。
+    async fn read_directory_without_size(&mut self, timeout: Duration) -> Result<Vec<DirectoryEntry>, String> {
+        let idle = Duration::from_millis(1500);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_len = 0usize;
+        let mut last_change = tokio::time::Instant::now();
+        loop {
+            self.link.poll_once(Duration::from_millis(100)).await?;
+            let len = self.received_len();
+            if len != last_len {
+                last_len = len;
+                last_change = tokio::time::Instant::now();
+            } else if last_len > 0 && last_change.elapsed() >= idle {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if last_len == 0 {
+                    return Err("设备没有报告目录大小，而且一直没收到目录数据".to_string());
+                }
+                break;
+            }
+        }
+        let data = self.take_received();
+        let entries = gfdi::parse_directory(&data);
+        self.progress(&format!(
+            "目录原始数据 {} 字节（大小未知，靠空闲判断收口），解析出 {} 项",
+            data.len(),
+            entries.len()
+        ));
+        self.directory = entries.clone();
+        Ok(entries)
+    }
+
+    /// 已收到的目录字节数（标准块 / 压缩块两条路都算）。
+    fn received_len(&self) -> usize {
+        let a = self.link.file_rx.as_ref().map(|r| r.data.len()).unwrap_or(0);
+        let b = self.link.compressed_rx.as_ref().map(|r| r.data.len()).unwrap_or(0);
+        a.max(b)
+    }
+
+    /// 取走已收到的目录数据并清掉接收器。
+    fn take_received(&mut self) -> Vec<u8> {
+        if let Some(rx) = self.link.compressed_rx.take() {
+            if !rx.data.is_empty() {
+                self.link.file_rx = None;
+                self.link.current_file = None;
+                return rx.data;
+            }
+        }
+        if let Some(rx) = self.link.file_rx.take() {
+            self.link.current_file = None;
+            return rx.data;
+        }
+        Vec::new()
     }
 
     /// 完整同步：返回所有下载的 FIT 文件。
@@ -1584,6 +1696,28 @@ impl BleSession {
             .iter()
             .filter(|e| e.is_fit() && self.options.wants(e))
             .count();
+        if total == 0 {
+            // 目录有内容但一个都不匹配，跟目录本来就是空的，是两件完全不同的事。
+            // 前者是我们的类型白名单不认这台设备的子类型，后者多半是协议没走通 ——
+            // 两种情况都不能让用户以为「设备上没文件」。
+            if dir.is_empty() {
+                self.progress(
+                    "目录 0 项：设备没有返回任何文件条目。\
+                     如果这台设备确实有运动记录，那是协议没走通（不是「没有新文件」）",
+                );
+            } else {
+                let kinds: Vec<String> = dir
+                    .iter()
+                    .map(|e| format!("{}#{}({}B)", e.file_name(), e.sub_type, e.file_size))
+                    .take(8)
+                    .collect();
+                self.progress(&format!(
+                    "目录有 {} 项但一个都不在白名单里（已跳过）：{}",
+                    dir.len(),
+                    kinds.join("、")
+                ));
+            }
+        }
         self.emit(BleEvent::Directory { total });
         let device = self.device_info();
         let mut out = Vec::new();
@@ -1892,5 +2026,50 @@ mod tests {
         assert_eq!(files[2].fit_type, "FIT_TYPE_68");
         assert_eq!(files[0].device.source, "ble");
         assert_eq!(files[0].device.serial, "3883393071");
+    }
+
+    /// 目录条数、配对指引这类提示必须真的送到界面上。
+    ///
+    /// `BleSession::progress()` 的回调以前从没接线，`on_event` 也没发过任何
+    /// 「目录共 N 项」，于是「设备目录里有 0 个待下载文件」是唯一能看到的信息 ——
+    /// 分不清是设备上没文件、类型白名单不认，还是目录根本没解析出来。
+    #[tokio::test]
+    async fn progress_reaches_the_event_sink() {
+        let dev = mock_device();
+        let transport: Arc<dyn BleTransport> = Arc::new(MockTransport::new(dev));
+        let link = BleLink::new(transport).await;
+        let mut session = BleSession::new(link, BleSyncOptions::default());
+
+        let seen: Arc<std::sync::Mutex<Vec<BleEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        session.on_event = Some(Arc::new(std::sync::Mutex::new(Box::new(
+            move |ev: BleEvent| {
+                if let Ok(mut v) = seen2.lock() {
+                    v.push(ev);
+                }
+            },
+        ))));
+
+        session
+            .sync_all(Duration::from_secs(5))
+            .await
+            .expect("sync_all");
+
+        let events = seen.lock().unwrap();
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                BleEvent::Notice { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices.iter().any(|n| n.contains("目录共")),
+            "目录条数必须作为 Notice 送到界面，实际收到: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("目录原始数据")),
+            "原始字节数也要能看到，实际收到: {notices:?}"
+        );
     }
 }

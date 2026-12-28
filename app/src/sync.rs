@@ -25,6 +25,11 @@ pub struct SyncReport {
     pub files_skipped: usize,
     pub messages_published: usize,
     pub errors: Vec<String>,
+    /// 「一个文件都没发」时的说明。
+    ///
+    /// 光说「没有新文件需要同步」是不够的：设备目录本来就是空的（协议没走通）
+    /// 和「目录里有文件但都发过了」是两回事，后者才是真的没问题。
+    pub note: String,
 }
 
 impl SyncReport {
@@ -283,7 +288,7 @@ async fn ble_sync_inner(
                 None
             }
         });
-        std::sync::Arc::new(ble::connect(want).await?)
+        std::sync::Arc::new(ble::connect(want, events.as_ref()).await?)
     };
 
     let opts = BleSyncOptions {
@@ -297,11 +302,23 @@ async fn ble_sync_inner(
     let downloaded = session
         .sync_all(std::time::Duration::from_secs(120))
         .await?;
-    let report = SyncReport {
+    // 目录条数要在 session 上取：sync_all 之后 directory 还在
+    let dir_len = session.directory.len();
+    let mut report = SyncReport {
         devices: 1,
         files_found: downloaded.len(),
         ..Default::default()
     };
+    if downloaded.is_empty() {
+        // 「一个都没发」有两种截然不同的原因，别混成一句「没有新文件」
+        report.note = if dir_len == 0 {
+            "设备返回的目录是 0 项 —— 如果这台设备确实有运动记录，那是协议没走通，\
+             不是「没有新文件」。详细看日志里「目录下载响应 / 目录原始数据」那几行"
+                .to_string()
+        } else {
+            format!("设备目录有 {dir_len} 项，但没有一项落在 FIT 类型白名单里（明细见日志）")
+        };
+    }
     // 下完就断开：手表蓝牙马上能被 Garmin Connect 重新连上
     let _ = session.link.transport().disconnect().await;
     if dry_run {

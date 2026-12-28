@@ -620,6 +620,11 @@ impl App {
     /// 把 BLE 事件翻成界面状态：进度环、阶段条、日志。
     fn on_ble_event(&mut self, ev: BleEvent) {
         match ev {
+            BleEvent::Notice { text } => {
+                // 配对指引、目录条数、跳过原因都走这里 —— 以前这些信息直接丢了
+                self.status_text = text.clone();
+                self.log(LogLevel::Info, &text);
+            }
             BleEvent::Connected { name } => {
                 self.connected_name = Some(name.clone());
                 self.phase = Phase::Handshake;
@@ -986,7 +991,12 @@ impl App {
                 Ok(report) => {
                     let ok = report.errors.is_empty();
                     let message = if report.files_published == 0 && report.errors.is_empty() {
-                        "没有新文件需要同步（设备上的文件都已发布过）".to_string()
+                        // 没有 note 才敢说「没有新文件」：目录是空的时候那句话是错的
+                        if report.note.is_empty() {
+                            "没有新文件需要同步（设备上的文件都已发布过）".to_string()
+                        } else {
+                            report.note.clone()
+                        }
                     } else {
                         report.summary()
                     };
